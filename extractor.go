@@ -340,6 +340,7 @@ func buildSignature(name string, paramsNode, returnNode *sitter.Node, src []byte
 }
 
 // isExportedForLang determines if a symbol is exported based on language conventions.
+// Returns false when export status cannot be determined from the AST capture.
 func isExportedForLang(name string, lang string) bool {
 	if len(name) == 0 {
 		return false
@@ -349,14 +350,13 @@ func isExportedForLang(name string, lang string) bool {
 		c := name[0]
 		return c >= 'A' && c <= 'Z'
 	case "rust":
-		// Rust uses pub keyword, but we can't determine that from the name alone.
-		// The tree-sitter query captures the full item; we check if it starts with "pub".
-		// For now, assume exported — the indexer can refine later.
-		return true
+		// Rust uses `pub` keyword which is not captured by our tree-sitter
+		// query. We cannot determine export status from the declaration name alone.
+		return false
 	case "javascript":
-		// JS exports are via export keyword, not name convention.
-		// Default to true; the indexer can refine with export detection.
-		return true
+		// JS exports are via `export` keyword at the module level, not
+		// attached to individual declarations. We cannot determine it here.
+		return false
 	default:
 		c := name[0]
 		return c >= 'A' && c <= 'Z'

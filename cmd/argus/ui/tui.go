@@ -3,6 +3,7 @@ package ui
 import (
 	"context"
 	"fmt"
+	"time"
 
 	"github.com/charmbracelet/bubbles/spinner"
 	tea "github.com/charmbracelet/bubbletea"
@@ -83,8 +84,13 @@ func (m TUIModel) startIndexing() tea.Cmd {
 	embedder := m.embedder
 	cfg := m.config
 	return func() tea.Msg {
-		indexer := argus.NewIndexer(client, embedder, 8)
-		result, err := indexer.Index(context.Background(), argus.IndexRequest{
+		indexCtx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+		defer cancel()
+		indexer, err := argus.NewIndexer(client, embedder, 8)
+		if err != nil {
+			return indexDoneMsg{result: nil, err: err}
+		}
+		result, err := indexer.Index(indexCtx, argus.IndexRequest{
 			Path:        cfg.CodebasePath,
 			WorkspaceID: cfg.WorkspaceID,
 		})
@@ -96,7 +102,9 @@ func (m TUIModel) loadComponents() tea.Cmd {
 	client := m.client
 	ws := m.config.WorkspaceID
 	return func() tea.Msg {
-		comps, err := client.GetComponentTree(context.Background(), ws)
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		comps, err := client.GetComponentTree(ctx, ws)
 		return componentsDoneMsg{components: comps, err: err}
 	}
 }
@@ -138,9 +146,11 @@ func (m TUIModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.state = stateMain
 		if msg.err != nil {
 			m.statusMsg = fmt.Sprintf("Indexing failed: %v", msg.err)
-		} else {
+		} else if msg.result != nil {
 			m.statusMsg = fmt.Sprintf("Indexed %d files, %d symbols, %d edges",
 				msg.result.FilesProcessed, msg.result.NodesCreated, msg.result.EdgesCreated)
+		} else {
+			m.statusMsg = "Indexing failed: no result"
 		}
 		m.layout()
 		return m, tea.Batch(m.chat.Init(), m.loadComponents())

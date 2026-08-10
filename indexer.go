@@ -55,9 +55,9 @@ type extractedFile struct {
 }
 
 // NewIndexer creates a new indexer. embedder is required for semantic search.
-func NewIndexer(client *FalkorClient, embedder Embedder, workers int, opts ...IndexerOption) *Indexer {
+func NewIndexer(client *FalkorClient, embedder Embedder, workers int, opts ...IndexerOption) (*Indexer, error) {
 	if embedder == nil {
-		panic("NewIndexer: embedder is required")
+		return nil, fmt.Errorf("NewIndexer: embedder is required")
 	}
 	if workers <= 0 {
 		workers = 8
@@ -70,7 +70,7 @@ func NewIndexer(client *FalkorClient, embedder Embedder, workers int, opts ...In
 	for _, opt := range opts {
 		opt(idx)
 	}
-	return idx
+	return idx, nil
 }
 
 // defaultIgnoreDirs are directories always skipped during indexing.
@@ -292,7 +292,9 @@ func (idx *Indexer) Index(ctx context.Context, req IndexRequest) (*IndexResult, 
 		embeddings, err := idx.embedder.Embed(ctx, texts)
 		if err != nil {
 			result.Errors = append(result.Errors, fmt.Errorf("embed: %w", err))
-		} else if len(embeddings) == len(allSymbols) {
+		} else if len(embeddings) != len(allSymbols) {
+			result.Errors = append(result.Errors, fmt.Errorf("embed: expected %d embeddings, got %d", len(allSymbols), len(embeddings)))
+		} else {
 			for i, emb := range embeddings {
 				allSymbols[i].Embedding = emb
 			}
@@ -394,12 +396,22 @@ func (idx *Indexer) Index(ctx context.Context, req IndexRequest) (*IndexResult, 
 		result.NodesCreated++
 
 		// Create PART_OF edges: symbol → component (using cached UIDs)
+		// Normalize component and symbol directories to the same path base.
+		compDir := filepath.ToSlash(comp.FilePath)
+		if filepath.IsAbs(compDir) {
+			compDir = filepath.ToSlash(filepath.Clean(comp.FilePath))
+		}
 		for _, ef := range extracted {
 			relDir := filepath.ToSlash(filepath.Dir(ef.relPath))
 			if relDir == "." {
-				relDir = req.Path
+				relDir = filepath.ToSlash(filepath.Clean(req.Path))
 			}
-			if comp.FilePath != relDir {
+			// Normalize: if compDir is absolute, make relDir absolute too
+			symDir := relDir
+			if filepath.IsAbs(compDir) && !filepath.IsAbs(symDir) {
+				symDir = filepath.ToSlash(filepath.Join(req.Path, symDir))
+			}
+			if compDir != symDir {
 				continue
 			}
 			for _, sym := range ef.result.Symbols {

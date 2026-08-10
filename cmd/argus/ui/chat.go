@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/charmbracelet/bubbles/spinner"
 	"github.com/charmbracelet/bubbles/textinput"
@@ -157,7 +158,8 @@ func (m *ChatModel) executeQuery(query string) tea.Cmd {
 	builder := m.builder
 	ws := m.workspace
 	return func() tea.Msg {
-		ctx := context.Background()
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
 		result, err := builder.Build(ctx, argus.CodeContextBuilderParams{
 			Query:       query,
 			WorkspaceID: ws,
