@@ -54,11 +54,10 @@ type extractedFile struct {
 	result  *ExtractResult
 }
 
-// NewIndexer creates a new indexer.  embedder is required for semantic search;
-// use NewNullEmbedder if you want to skip embeddings (e.g. for tests).
+// NewIndexer creates a new indexer. embedder is required for semantic search.
 func NewIndexer(client *FalkorClient, embedder Embedder, workers int, opts ...IndexerOption) *Indexer {
 	if embedder == nil {
-		panic("NewIndexer: embedder is required (use NewNullEmbedder to skip)")
+		panic("NewIndexer: embedder is required")
 	}
 	if workers <= 0 {
 		workers = 8

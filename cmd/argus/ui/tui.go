@@ -50,7 +50,6 @@ type TUIModel struct {
 type TUIConfig struct {
 	CodebasePath string
 	WorkspaceID  string
-	NullEmbed    bool // true when TEI URL is empty
 }
 
 // NewTUIModel creates the main TUI model.
@@ -67,7 +66,7 @@ func NewTUIModel(cfg TUIConfig, client *argus.FalkorClient, embedder argus.Embed
 		client:     client,
 		embedder:   embedder,
 		spinner:    sp,
-		chat:       NewChatModel(builder, cfg.WorkspaceID, cfg.NullEmbed),
+		chat:       NewChatModel(builder, cfg.WorkspaceID),
 		components: NewComponentsModel(),
 	}
 }

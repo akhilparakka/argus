@@ -79,21 +79,11 @@ func (b *CodeContextBuilder) Build(ctx context.Context, params CodeContextBuilde
 		return CodeContext{}, fmt.Errorf("embed query: %w", err)
 	}
 
-	// Guard against zero/degenerate query embeddings.
-	skipSemantic := isZeroVector(embeddedQuery[0])
-	if skipSemantic {
-		slog.Warn("[CodeContextBuilder] query embedding is zero vector, falling back to BM25 only")
-	}
-
-	var semanticNodes, bm25Nodes []CodeNode
-
 	// 2. Concurrent semantic + BM25 search over :Code nodes.
 	// Failures in either search are logged but not fatal — we still fuse what we have.
+	var semanticNodes, bm25Nodes []CodeNode
 	eg, egctx := errgroup.WithContext(ctx)
 	eg.Go(func() error {
-		if skipSemantic {
-			return nil
-		}
 		var err error
 		semanticNodes, err = b.client.SearchCodeSemantic(egctx, params.WorkspaceID, toFloat64Slice(embeddedQuery[0]), "", 20)
 		if err != nil {
@@ -289,14 +279,4 @@ func toFloat64Slice(v []float32) []float64 {
 		out[i] = float64(f)
 	}
 	return out
-}
-
-// isZeroVector returns true if every element is zero (degenerate embedding).
-func isZeroVector(v []float32) bool {
-	for _, f := range v {
-		if f != 0 {
-			return false
-		}
-	}
-	return true
 }

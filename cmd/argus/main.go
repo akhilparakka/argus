@@ -44,15 +44,12 @@ func main() {
 	}
 	defer client.Close()
 
-	// Create embedder
-	var embedder argus.Embedder
-	nullEmbed := false
+	// Create embedder — TEI is required for semantic search.
 	if cfg.TEIURL == "" {
-		embedder = argus.NewNullEmbedder(cfg.EmbeddingDim)
-		nullEmbed = true
-	} else {
-		embedder = argus.NewTEIEmbedder(cfg.TEIURL, cfg.EmbeddingDim)
+		fmt.Fprintln(os.Stderr, "TEI_URL is required. Set it in config or run 'argus init'.")
+		os.Exit(1)
 	}
+	embedder := argus.NewTEIEmbedder(cfg.TEIURL, cfg.EmbeddingDim)
 
 	// Set rerank env vars (retrieval.go reads from os.Getenv)
 	if cfg.RerankURL != "" {
@@ -66,7 +63,6 @@ func main() {
 	tuiCfg := ui.TUIConfig{
 		CodebasePath: cfg.CodebasePath,
 		WorkspaceID:  cfg.WorkspaceID,
-		NullEmbed:    nullEmbed,
 	}
 	m := ui.NewTUIModel(tuiCfg, client, embedder)
 	p := tea.NewProgram(m, tea.WithAltScreen())

@@ -39,11 +39,10 @@ type ChatModel struct {
 	width    int
 	height   int
 	ready    bool
-	nullEmbed bool // true when using NullEmbedder
 }
 
 // NewChatModel creates a new chat pane.
-func NewChatModel(builder *argus.CodeContextBuilder, workspace string, nullEmbed bool) ChatModel {
+func NewChatModel(builder *argus.CodeContextBuilder, workspace string) ChatModel {
 	ti := textinput.New()
 	ti.Placeholder = "Ask about the codebase..."
 	ti.Focus()
@@ -57,7 +56,6 @@ func NewChatModel(builder *argus.CodeContextBuilder, workspace string, nullEmbed
 		spinner:   sp,
 		builder:   builder,
 		workspace: workspace,
-		nullEmbed: nullEmbed,
 	}
 }
 
@@ -89,10 +87,6 @@ func (m ChatModel) welcomeText() string {
 	b.WriteString("Welcome to Argus Code Search\n")
 	b.WriteString(strings.Repeat("-", 40) + "\n\n")
 	b.WriteString("Type a question about your codebase and press Enter.\n\n")
-	if m.nullEmbed {
-		b.WriteString("NOTE: No TEI endpoint configured. Semantic search is disabled.\n")
-		b.WriteString("Only BM25 full-text search is active.\n\n")
-	}
 	b.WriteString("Examples:\n")
 	b.WriteString("  How does authentication work?\n")
 	b.WriteString("  What does the Indexer do?\n")

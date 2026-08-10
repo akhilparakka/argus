@@ -131,29 +131,3 @@ func (e *TEIEmbedder) embedChunk(ctx context.Context, texts []string) ([][]float
 	}
 	return out, nil
 }
-
-// NullEmbedder returns zero vectors. Useful for tests or when semantic
-// search is not needed.
-type NullEmbedder struct {
-	dimension int
-}
-
-// NewNullEmbedder creates a no-op embedder that produces zero vectors.
-func NewNullEmbedder(dimension int) *NullEmbedder {
-	if dimension <= 0 {
-		dimension = 768
-	}
-	return &NullEmbedder{dimension: dimension}
-}
-
-// Embed returns zero vectors for every input.
-func (e *NullEmbedder) Embed(_ context.Context, texts []string) ([][]float32, error) {
-	out := make([][]float32, len(texts))
-	for i := range out {
-		out[i] = make([]float32, e.dimension)
-	}
-	return out, nil
-}
-
-// Dimension returns the vector dimension this embedder produces.
-func (e *NullEmbedder) Dimension() int { return e.dimension }
