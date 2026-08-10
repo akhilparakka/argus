@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
-	"os"
 	"sort"
 	"strings"
 	"time"
@@ -13,8 +12,18 @@ import (
 	"golang.org/x/sync/errgroup"
 )
 
-// DefaultRRFK is the constant used in the RRF formula: 1/(k + rank).
-const DefaultRRFK = 60
+// Retrieval tuning constants.
+const (
+	DefaultRRFK                     = 60
+	defaultSemanticSearchLimit      = 20
+	defaultBM25SearchLimit          = 20
+	defaultCallGraphExpansionDepth  = 2
+	defaultCallGraphTopHits         = 3
+	defaultFinalResultCap           = 30
+	defaultRerankTimeout            = 30 * time.Second
+	defaultContextSeparatorWidth      = 70
+	defaultDocCommentTruncateLength = 300
+)
 
 // rrfScore calculates the RRF contribution for a given rank.
 func rrfScore(rank, k int) float64 {
@@ -44,13 +53,21 @@ func toBM25Query(text string) string {
 // CodeContextBuilder retrieves relevant code symbols for a natural language query.
 // Pipeline: embed query -> semantic + BM25 (concurrent) -> callgraph BFS -> RRF fusion -> cross-encoder rerank -> format.
 type CodeContextBuilder struct {
-	client   *FalkorClient
-	embedder Embedder
+	client     *FalkorClient
+	embedder   Embedder
+	rerankURL  string
+	rerankToken string
 }
 
 // NewCodeContextBuilder creates a builder backed by the given FalkorDB client and embedder.
-func NewCodeContextBuilder(client *FalkorClient, embedder Embedder) *CodeContextBuilder {
-	return &CodeContextBuilder{client: client, embedder: embedder}
+// rerankURL and rerankToken are optional; if empty, reranking is skipped.
+func NewCodeContextBuilder(client *FalkorClient, embedder Embedder, rerankURL, rerankToken string) *CodeContextBuilder {
+	return &CodeContextBuilder{
+		client:      client,
+		embedder:    embedder,
+		rerankURL:   rerankURL,
+		rerankToken: rerankToken,
+	}
 }
 
 // CodeContext is the result of a code retrieval pipeline.
@@ -85,7 +102,7 @@ func (b *CodeContextBuilder) Build(ctx context.Context, params CodeContextBuilde
 	eg, egctx := errgroup.WithContext(ctx)
 	eg.Go(func() error {
 		var err error
-		semanticNodes, err = b.client.SearchCodeSemantic(egctx, params.WorkspaceID, toFloat64Slice(embeddedQuery[0]), "", 20)
+		semanticNodes, err = b.client.SearchCodeSemantic(egctx, params.WorkspaceID, toFloat64Slice(embeddedQuery[0]), "", defaultSemanticSearchLimit)
 		if err != nil {
 			slog.Warn("[CodeContextBuilder] semantic search failed", "error", err)
 		}
@@ -95,7 +112,7 @@ func (b *CodeContextBuilder) Build(ctx context.Context, params CodeContextBuilde
 	eg.Go(func() error {
 		var err error
 		bm25Query := toBM25Query(params.Query)
-		bm25Nodes, err = b.client.SearchCodeBM25(egctx, params.WorkspaceID, bm25Query, "", 20)
+		bm25Nodes, err = b.client.SearchCodeBM25(egctx, params.WorkspaceID, bm25Query, "", defaultBM25SearchLimit)
 		if err != nil {
 			slog.Warn("[CodeContextBuilder] BM25 search failed", "error", err)
 		}
@@ -110,15 +127,15 @@ func (b *CodeContextBuilder) Build(ctx context.Context, params CodeContextBuilde
 		"semantic_nodes", len(semanticNodes),
 		"bm25_nodes", len(bm25Nodes))
 
-	// 3. Call-graph BFS: expand top semantic hits forward 2 hops.
+	// 3. Call-graph BFS: expand top semantic hits forward defaultCallGraphExpansionDepth hops.
 	// This discovers callees the user probably cares about even if they
 	// didn't name them in the query.
 	var callGraphNodes []CodeNode
 	for i, hit := range semanticNodes {
-		if i >= 3 { // only expand top-3 hits to keep latency low
+		if i >= defaultCallGraphTopHits {
 			break
 		}
-		cg, err := b.client.GetCallGraph(ctx, params.WorkspaceID, hit.QualifiedName, "forward", 2)
+		cg, err := b.client.GetCallGraph(ctx, params.WorkspaceID, hit.QualifiedName, "forward", defaultCallGraphExpansionDepth)
 		if err != nil {
 			slog.Warn("[CodeContextBuilder] call graph expansion failed",
 				"qname", hit.QualifiedName, "error", err)
@@ -130,12 +147,10 @@ func (b *CodeContextBuilder) Build(ctx context.Context, params CodeContextBuilde
 	// 4. RRF fusion: merge semantic + BM25 + callgraph into one ranked list.
 	fused := fusionCodeNodes(semanticNodes, bm25Nodes, callGraphNodes, DefaultRRFK)
 
-	// 5. Cross-encoder rerank (optional, gated on RERANK_URL): reorder
-	// the RRF-fused symbols by joint query relevance so the most
-	// pertinent code surfaces at the top instead of relying on the
-	// noisy RRF order alone.
-	if rerankURL := os.Getenv("RERANK_URL"); rerankURL != "" && len(fused) > 1 {
-		rc := NewRerankClient(rerankURL, os.Getenv("RERANK_TOKEN"))
+	// 5. Cross-encoder rerank (optional): reorder the RRF-fused symbols by
+	// joint query relevance so the most pertinent code surfaces at the top.
+	if b.rerankURL != "" && len(fused) > 1 {
+		rc := NewRerankClient(b.rerankURL, b.rerankToken)
 		texts := make([]string, len(fused))
 		for i, n := range fused {
 			parts := []string{n.Kind, n.Name}
@@ -147,7 +162,7 @@ func (b *CodeContextBuilder) Build(ctx context.Context, params CodeContextBuilde
 			}
 			texts[i] = strings.Join(parts, " ")
 		}
-		rctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		rctx, cancel := context.WithTimeout(ctx, defaultRerankTimeout)
 		order, rerr := rc.Rerank(rctx, params.Query, texts)
 		cancel()
 		if rerr == nil && len(order) > 0 {
@@ -164,8 +179,8 @@ func (b *CodeContextBuilder) Build(ctx context.Context, params CodeContextBuilde
 		}
 	}
 
-	if len(fused) > 30 {
-		fused = fused[:30]
+	if len(fused) > defaultFinalResultCap {
+		fused = fused[:defaultFinalResultCap]
 	}
 
 	// 6. Format into LLM-ready context.
@@ -244,7 +259,7 @@ func buildCodeContext(nodes []CodeNode, query string) string {
 
 	var b strings.Builder
 	fmt.Fprintf(&b, "RELEVANT CODE SYMBOLS for query: %q\n", query)
-	fmt.Fprintln(&b, strings.Repeat("\u2500", 70))
+	fmt.Fprintln(&b, strings.Repeat("\u2500", defaultContextSeparatorWidth))
 
 	for _, n := range nodes {
 		fmt.Fprintf(&b, "\n[%s] %s", n.Kind, n.Name)
@@ -260,8 +275,8 @@ func buildCodeContext(nodes []CodeNode, query string) string {
 		}
 		if n.DocComment != "" {
 			doc := n.DocComment
-			if len(doc) > 300 {
-				doc = doc[:300] + "..."
+			if len(doc) > defaultDocCommentTruncateLength {
+				doc = doc[:defaultDocCommentTruncateLength] + "..."
 			}
 			fmt.Fprintf(&b, "  doc:       %s\n", doc)
 		}

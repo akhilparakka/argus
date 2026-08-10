@@ -46,7 +46,7 @@ func NewChatModel(builder *argus.CodeContextBuilder, workspace string) ChatModel
 	ti := textinput.New()
 	ti.Placeholder = "Ask about the codebase..."
 	ti.Focus()
-	ti.CharLimit = 500
+	ti.CharLimit = 2000
 
 	sp := spinner.New()
 	sp.Spinner = spinner.Dot

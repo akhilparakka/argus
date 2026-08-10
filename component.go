@@ -9,6 +9,12 @@ import (
 	"strings"
 )
 
+// Component enrichment tuning constants.
+const (
+	defaultComponentEnrichmentBatchSize = 40
+	defaultMaxSymbolsPerComponent       = 20
+)
+
 // DetectComponents groups symbols by directory into component CodeNodes.
 // Each unique directory becomes a component. The name is set to the relative
 // directory path; if an LLM provider is configured the indexer overwrites it
@@ -58,7 +64,7 @@ func EnrichComponents(
 		return nil, nil
 	}
 
-	const batchSize = 40
+	const batchSize = defaultComponentEnrichmentBatchSize
 	result := make(map[string]ComponentEnrichment, len(components))
 
 	for i := 0; i < len(components); i += batchSize {
@@ -164,15 +170,15 @@ Directories and their symbols:
 		symbols := symbolSummaries[comp.FilePath]
 
 		fmt.Fprintf(&b, "\n--- %s ---\n", relPath)
-		limit := 20
+		limit := defaultMaxSymbolsPerComponent
 		if len(symbols) < limit {
 			limit = len(symbols)
 		}
 		for _, sym := range symbols[:limit] {
 			fmt.Fprintf(&b, "  %s\n", sym)
 		}
-		if len(symbols) > 20 {
-			fmt.Fprintf(&b, "  ... and %d more symbols\n", len(symbols)-20)
+		if len(symbols) > defaultMaxSymbolsPerComponent {
+			fmt.Fprintf(&b, "  ... and %d more symbols\n", len(symbols)-defaultMaxSymbolsPerComponent)
 		}
 	}
 

@@ -49,20 +49,18 @@ func main() {
 		fmt.Fprintln(os.Stderr, "TEI_URL is required. Set it in config or run 'argus init'.")
 		os.Exit(1)
 	}
-	embedder := argus.NewTEIEmbedder(cfg.TEIURL, cfg.EmbeddingDim)
-
-	// Set rerank env vars (retrieval.go reads from os.Getenv)
-	if cfg.RerankURL != "" {
-		os.Setenv("RERANK_URL", cfg.RerankURL)
-	}
-	if cfg.RerankToken != "" {
-		os.Setenv("RERANK_TOKEN", cfg.RerankToken)
+	embedder, err := argus.NewTEIEmbedder(cfg.TEIURL, cfg.EmbeddingDim)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "failed to create embedder: %v\n", err)
+		os.Exit(1)
 	}
 
 	// Launch TUI
 	tuiCfg := ui.TUIConfig{
 		CodebasePath: cfg.CodebasePath,
 		WorkspaceID:  cfg.WorkspaceID,
+		RerankURL:    cfg.RerankURL,
+		RerankToken:  cfg.RerankToken,
 	}
 	m := ui.NewTUIModel(tuiCfg, client, embedder)
 	p := tea.NewProgram(m, tea.WithAltScreen())

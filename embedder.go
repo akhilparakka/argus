@@ -10,52 +10,51 @@ import (
 	"time"
 )
 
+const (
+	defaultTEIEmbedBatchSize = 32
+	defaultTEIHTTPTimeout    = 30 * time.Second
+)
+
 // TEIEmbedder calls a Text Embeddings Inference (TEI) service.
 type TEIEmbedder struct {
 	baseURL    string
 	dimension  int
-	batchSize  int
 	httpClient *http.Client
-	timeout    time.Duration
 }
 
 // NewTEIEmbedder creates a TEI embedder with the given endpoint and dimension.
 // dimension must match the model loaded in TEI and the FalkorDB vector index.
-func NewTEIEmbedder(baseURL string, dimension int) *TEIEmbedder {
+func NewTEIEmbedder(baseURL string, dimension int) (*TEIEmbedder, error) {
 	if baseURL == "" {
-		baseURL = "http://localhost:8081"
+		return nil, fmt.Errorf("NewTEIEmbedder: baseURL is required")
 	}
 	if dimension <= 0 {
-		dimension = 768 // BAAI/bge-base-en-v1.5 default
+		return nil, fmt.Errorf("NewTEIEmbedder: dimension must be > 0, got %d", dimension)
 	}
 	return &TEIEmbedder{
 		baseURL:   baseURL,
 		dimension: dimension,
-		batchSize: 32,
 		httpClient: &http.Client{
-			Timeout: 30 * time.Second,
+			Timeout: defaultTEIHTTPTimeout,
 		},
-		timeout: 30 * time.Second,
-	}
+	}, nil
 }
 
-// Embed generates vectors for the given texts.  It batches internally.
+// Embed generates vectors for the given texts. It batches internally.
 func (e *TEIEmbedder) Embed(ctx context.Context, texts []string) ([][]float32, error) {
 	if len(texts) == 0 {
 		return nil, nil
 	}
 
-	// Validate all texts are non-empty
 	for i, t := range texts {
 		if t == "" {
 			return nil, fmt.Errorf("text at index %d is empty", i)
 		}
 	}
 
-	// Batch into chunks
 	var all [][]float32
-	for i := 0; i < len(texts); i += e.batchSize {
-		end := i + e.batchSize
+	for i := 0; i < len(texts); i += defaultTEIEmbedBatchSize {
+		end := i + defaultTEIEmbedBatchSize
 		if end > len(texts) {
 			end = len(texts)
 		}
@@ -117,7 +116,6 @@ func (e *TEIEmbedder) embedChunk(ctx context.Context, texts []string) ([][]float
 		return nil, fmt.Errorf("expected %d embeddings, got %d", len(texts), len(result))
 	}
 
-	// Convert float64 → float32
 	out := make([][]float32, len(result))
 	for i, vec := range result {
 		if len(vec) != e.dimension {

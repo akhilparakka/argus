@@ -220,7 +220,7 @@ func (c *FalkorClient) GetFileHashes(_ context.Context, workspaceID string) (map
 // SearchCodeSemantic performs vector similarity search over :Code nodes.
 func (c *FalkorClient) SearchCodeSemantic(_ context.Context, workspaceID string, embedding []float64, kind string, limit int) ([]CodeNode, error) {
 	if limit <= 0 {
-		limit = 10
+		return nil, fmt.Errorf("SearchCodeSemantic: limit must be > 0, got %d", limit)
 	}
 
 	vec32 := toFloat32Slice(embedding)
@@ -272,7 +272,7 @@ func (c *FalkorClient) SearchCodeSemantic(_ context.Context, workspaceID string,
 // SearchCodeBM25 performs full-text search over :Code node names.
 func (c *FalkorClient) SearchCodeBM25(_ context.Context, workspaceID, query, kind string, limit int) ([]CodeNode, error) {
 	if limit <= 0 {
-		limit = 10
+		return nil, fmt.Errorf("SearchCodeBM25: limit must be > 0, got %d", limit)
 	}
 
 	kindFilter := ""
@@ -320,7 +320,7 @@ func (c *FalkorClient) SearchCodeBM25(_ context.Context, workspaceID, query, kin
 // GetCallGraph traverses CALLS edges forward or reverse from a function.
 func (c *FalkorClient) GetCallGraph(_ context.Context, workspaceID, qualifiedName, direction string, depth int) (*CallGraph, error) {
 	if depth <= 0 || depth > 10 {
-		depth = 3
+		return nil, fmt.Errorf("GetCallGraph: depth must be 1-10, got %d", depth)
 	}
 
 	var relPattern string

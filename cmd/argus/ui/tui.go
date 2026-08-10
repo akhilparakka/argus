@@ -50,6 +50,8 @@ type TUIModel struct {
 type TUIConfig struct {
 	CodebasePath string
 	WorkspaceID  string
+	RerankURL    string
+	RerankToken  string
 }
 
 // NewTUIModel creates the main TUI model.
@@ -58,7 +60,7 @@ func NewTUIModel(cfg TUIConfig, client *argus.FalkorClient, embedder argus.Embed
 	sp.Spinner = spinner.MiniDot
 	sp.Style = lipgloss.NewStyle().Foreground(lipgloss.Color("6"))
 
-	builder := argus.NewCodeContextBuilder(client, embedder)
+	builder := argus.NewCodeContextBuilder(client, embedder, cfg.RerankURL, cfg.RerankToken)
 
 	return TUIModel{
 		state:      stateIndexing,

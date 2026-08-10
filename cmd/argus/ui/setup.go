@@ -49,7 +49,7 @@ func RunSetup() (*SetupResult, error) {
 		huh.NewGroup(
 			huh.NewInput().
 				Title("TEI URL").
-				Description("Text Embeddings Inference endpoint (leave empty to disable semantic search)").
+				Description("Text Embeddings Inference endpoint (required for semantic search)").
 				Value(&cfg.TEIURL),
 			huh.NewInput().
 				Title("Embedding Dimension").
