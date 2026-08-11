@@ -48,29 +48,6 @@ services:
     networks:
       - argus
 
-  # ── Optional: Ollama (LLM for answering) ───────────────────────────
-  # NOTE: Argus's TUI does NOT currently call an LLM.
-  # This is here for future use if you wire LLM answering into the TUI
-  # (like terminalator's codechat does).
-  # Env vars you would need: LLM_API_KEY, LLM_BASE_URL, MODEL_NAME
-  ollama:
-    image: ollama/ollama:latest
-    restart: always
-    ports:
-      - "11434:11434"
-    volumes:
-      - ollama_data:/root/.ollama
-    networks:
-      - argus
-    # For GPU support, uncomment:
-    # deploy:
-    #   resources:
-    #     reservations:
-    #       devices:
-    #         - driver: nvidia
-    #           count: 1
-    #           capabilities: [gpu]
-
 networks:
   argus:
     driver: bridge
@@ -79,4 +56,3 @@ volumes:
   falkordb_data:
   tei_data:
   tei_reranker_data:
-  ollama_data:
