@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"log/slog"
 	"path/filepath"
 	"strings"
 )
@@ -141,10 +140,6 @@ func enrichBatch(
 			}
 		}
 	}
-
-	slog.Debug("[EnrichComponents] batch done",
-		"requested", len(components),
-		"enriched", len(result))
 
 	return result, nil
 }

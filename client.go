@@ -16,6 +16,37 @@ type FalkorClient struct {
 	name  string
 }
 
+// PingFalkorDB verifies that a FalkorDB instance is reachable at addr.
+// It returns a clear error for connection failures vs non-FalkorDB servers.
+func PingFalkorDB(addr string) error {
+	db, err := falkordb.FalkorDBNew(&falkordb.ConnectionOption{Addr: addr})
+	if err != nil {
+		return fmt.Errorf("connect to FalkorDB at %s: %w", addr, err)
+	}
+	// Select a throw-away graph and run a trivial query.
+	// FalkorDB auto-creates graphs, so this both pings the server and
+	// verifies the GRAPH.QUERY module is loaded.
+	g := db.SelectGraph("_argus_ping")
+	_, err = g.Query("RETURN 1", nil, nil)
+	if err != nil {
+		errStr := strings.ToLower(err.Error())
+		// Connection-level errors
+		if strings.Contains(errStr, "connection refused") ||
+			strings.Contains(errStr, "no route to host") ||
+			strings.Contains(errStr, "timeout") ||
+			strings.Contains(errStr, "dial tcp") ||
+			strings.Contains(errStr, "no such host") {
+			return fmt.Errorf("FalkorDB at %s is unreachable (connection failed): %w", addr, err)
+		}
+		// Module not loaded — plain Redis or wrong server
+		if strings.Contains(errStr, "unknown command") {
+			return fmt.Errorf("server at %s does not appear to be FalkorDB (GRAPH.QUERY command missing)", addr)
+		}
+		return fmt.Errorf("FalkorDB at %s did not respond: %w", addr, err)
+	}
+	return nil
+}
+
 // NewFalkorClient creates a new client connected to the given FalkorDB instance.
 // It creates the graph if it doesn't exist and sets up indexes.
 func NewFalkorClient(addr, graphName string) (*FalkorClient, error) {

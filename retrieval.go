@@ -3,7 +3,6 @@ package argus
 import (
 	"context"
 	"fmt"
-	"log/slog"
 	"sort"
 	"strings"
 	"time"
@@ -104,7 +103,7 @@ func (b *CodeContextBuilder) Build(ctx context.Context, params CodeContextBuilde
 		var err error
 		semanticNodes, err = b.client.SearchCodeSemantic(egctx, params.WorkspaceID, toFloat64Slice(embeddedQuery[0]), "", defaultSemanticSearchLimit)
 		if err != nil {
-			slog.Warn("[CodeContextBuilder] semantic search failed", "error", err)
+			// Silently continue with empty semantic results.
 		}
 		return nil
 	})
@@ -114,7 +113,7 @@ func (b *CodeContextBuilder) Build(ctx context.Context, params CodeContextBuilde
 		bm25Query := toBM25Query(params.Query)
 		bm25Nodes, err = b.client.SearchCodeBM25(egctx, params.WorkspaceID, bm25Query, "", defaultBM25SearchLimit)
 		if err != nil {
-			slog.Warn("[CodeContextBuilder] BM25 search failed", "error", err)
+			// Silently continue with empty BM25 results.
 		}
 		return nil
 	})
@@ -122,10 +121,6 @@ func (b *CodeContextBuilder) Build(ctx context.Context, params CodeContextBuilde
 	if err := eg.Wait(); err != nil {
 		return CodeContext{}, err
 	}
-
-	slog.Debug("code retrieval raw results",
-		"semantic_nodes", len(semanticNodes),
-		"bm25_nodes", len(bm25Nodes))
 
 	// 3. Call-graph BFS: expand top semantic hits forward defaultCallGraphExpansionDepth hops.
 	// This discovers callees the user probably cares about even if they
@@ -137,8 +132,6 @@ func (b *CodeContextBuilder) Build(ctx context.Context, params CodeContextBuilde
 		}
 		cg, err := b.client.GetCallGraph(ctx, params.WorkspaceID, hit.QualifiedName, "forward", defaultCallGraphExpansionDepth, 0)
 		if err != nil {
-			slog.Warn("[CodeContextBuilder] call graph expansion failed",
-				"qname", hit.QualifiedName, "error", err)
 			continue
 		}
 		callGraphNodes = append(callGraphNodes, cg.Nodes...)
@@ -173,9 +166,6 @@ func (b *CodeContextBuilder) Build(ctx context.Context, params CodeContextBuilde
 				}
 			}
 			fused = reordered
-			slog.Debug("[CodeContextBuilder] reranked", "count", len(fused))
-		} else if rerr != nil {
-			slog.Warn("[CodeContextBuilder] rerank failed, keeping RRF order", "error", rerr)
 		}
 	}
 
@@ -190,10 +180,6 @@ func (b *CodeContextBuilder) Build(ctx context.Context, params CodeContextBuilde
 		WorkspaceID: params.WorkspaceID,
 		Content:     buildCodeContext(fused, params.Query),
 	}
-
-	slog.Debug("code context built",
-		"fused_nodes", len(fused),
-		"context_length", len(codeCtx.Content))
 
 	return codeCtx, nil
 }

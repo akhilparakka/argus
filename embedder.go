@@ -40,6 +40,25 @@ func NewTEIEmbedder(baseURL string, dimension int) (*TEIEmbedder, error) {
 	}, nil
 }
 
+// PingTEI sends a lightweight request to verify the TEI endpoint is alive.
+func PingTEI(baseURL string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, "GET", baseURL+"/health", nil)
+	if err != nil {
+		return fmt.Errorf("create health request: %w", err)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return fmt.Errorf("TEI at %s unreachable: %w", baseURL, err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("TEI at %s returned status %d", baseURL, resp.StatusCode)
+	}
+	return nil
+}
+
 // Embed generates vectors for the given texts. It batches internally.
 func (e *TEIEmbedder) Embed(ctx context.Context, texts []string) ([][]float32, error) {
 	if len(texts) == 0 {
@@ -72,6 +91,41 @@ func (e *TEIEmbedder) Embed(ctx context.Context, texts []string) ([][]float32, e
 
 // Dimension returns the vector dimension this embedder produces.
 func (e *TEIEmbedder) Dimension() int { return e.dimension }
+
+// FetchTEIDimension queries the TEI /info endpoint and returns the model's
+// embedding dimension. This lets the setup wizard auto-fill the dimension field.
+func FetchTEIDimension(baseURL string) (int, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, "GET", baseURL+"/info", nil)
+	if err != nil {
+		return 0, fmt.Errorf("create info request: %w", err)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return 0, fmt.Errorf("TEI at %s unreachable: %w", baseURL, err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return 0, fmt.Errorf("TEI at %s returned status %d", baseURL, resp.StatusCode)
+	}
+	var info struct {
+		ModelID    string `json:"model_id"`
+		ModelType  string `json:"model_type"`
+		MaxTokens  int    `json:"max_input_length"`
+		MaxClients int    `json:"max_client_batch_size"`
+		Tokenizers []struct {
+			Dimension int `json:"dimension"`
+		} `json:"tokenizers"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&info); err != nil {
+		return 0, fmt.Errorf("decode TEI info: %w", err)
+	}
+	if len(info.Tokenizers) > 0 && info.Tokenizers[0].Dimension > 0 {
+		return info.Tokenizers[0].Dimension, nil
+	}
+	return 0, fmt.Errorf("TEI info did not contain a dimension")
+}
 
 // embedChunk sends one batch to TEI.
 func (e *TEIEmbedder) embedChunk(ctx context.Context, texts []string) ([][]float32, error) {

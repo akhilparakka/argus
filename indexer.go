@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"io"
 	"io/fs"
 	"log/slog"
 	"os"
@@ -22,12 +23,19 @@ func WithProvider(p LLMProvider) IndexerOption {
 	return func(idx *Indexer) { idx.provider = p }
 }
 
+// WithLogger sets a logger for diagnostic output.
+// If nil, the indexer runs silently.
+func WithLogger(l *slog.Logger) IndexerOption {
+	return func(idx *Indexer) { idx.logger = l }
+}
+
 // Indexer orchestrates code indexing: walk → parse → extract → qualify → embed → store.
 type Indexer struct {
 	client   *FalkorClient
 	embedder Embedder     // required for semantic search
 	provider LLMProvider // optional — enables LLM component enrichment
 	workers  int
+	logger   *slog.Logger // optional — nil means silent
 }
 
 // storedSymbol tracks a symbol after it's been stored in FalkorDB.
@@ -66,6 +74,7 @@ func NewIndexer(client *FalkorClient, embedder Embedder, workers int, opts ...In
 		client:   client,
 		embedder: embedder,
 		workers:  workers,
+		logger:   slog.New(slog.NewTextHandler(io.Discard, nil)),
 	}
 	for _, opt := range opts {
 		opt(idx)
@@ -125,7 +134,7 @@ func (idx *Indexer) Index(ctx context.Context, req IndexRequest) (*IndexResult, 
 	// 3. Hash check (incremental indexing)
 	existingHashes, err := idx.client.GetFileHashes(ctx, req.WorkspaceID)
 	if err != nil {
-		slog.Warn("could not get file hashes, doing full reindex", "error", err)
+		idx.logger.Warn("could not get file hashes, doing full reindex", "error", err)
 		existingHashes = make(map[string]string)
 	}
 
@@ -438,12 +447,12 @@ func (idx *Indexer) Index(ctx context.Context, req IndexRequest) (*IndexResult, 
 		symbolSummaries := buildComponentSummaries(extracted, req.Path)
 		enrichments, err := EnrichComponents(ctx, idx.provider, components, symbolSummaries)
 		if err != nil {
-			slog.Warn("component enrichment failed, keeping path names", "error", err)
+			idx.logger.Warn("component enrichment failed, keeping path names", "error", err)
 		} else {
 			for _, comp := range components {
 				if e, ok := enrichments[comp.FilePath]; ok {
 					if err := idx.client.UpdateComponentMeta(ctx, req.WorkspaceID, comp.QualifiedName, e.Name, e.Role, e.Description); err != nil {
-						slog.Warn("update component meta failed", "component", comp.Name, "error", err)
+						idx.logger.Warn("update component meta failed", "component", comp.Name, "error", err)
 					}
 				}
 			}
@@ -493,7 +502,7 @@ func (idx *Indexer) discoverRoots(projectPath string) map[Language]string {
 	for lang, plugin := range seen {
 		root, err := plugin.Qualifier.DiscoverRoot(projectPath)
 		if err != nil {
-			slog.Warn("discover root failed", "language", lang, "error", err)
+			idx.logger.Warn("discover root failed", "language", lang, "error", err)
 			roots[lang] = projectPath
 			continue
 		}
