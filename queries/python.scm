@@ -1,0 +1,34 @@
+; ── Functions ──────────────────────────────────────────────────────────
+; Named top-level function definitions.
+(function_definition
+  name: (identifier) @name
+  parameters: (parameters) @params
+  return_type: (_)? @return
+  body: (block) @body) @function
+
+; ── Class methods ──────────────────────────────────────────────────────
+(class_definition
+  name: (identifier) @receiver
+  body: (block
+    (function_definition
+      name: (identifier) @name
+      parameters: (parameters) @params
+      return_type: (_)? @return
+      body: (block) @body) @method))
+
+; ── Classes ────────────────────────────────────────────────────────────
+(class_definition
+  name: (identifier) @name
+  body: (block) @body) @struct
+
+; ── Function calls ─────────────────────────────────────────────────────
+; Direct function call: foo()
+(call
+  function: (identifier) @callee) @call
+
+; ── Method calls ───────────────────────────────────────────────────────
+; Attribute call: obj.method()
+(call
+  function: (attribute
+    object: (_) @object
+    attribute: (identifier) @method)) @method_call

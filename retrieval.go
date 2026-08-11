@@ -135,7 +135,7 @@ func (b *CodeContextBuilder) Build(ctx context.Context, params CodeContextBuilde
 		if i >= defaultCallGraphTopHits {
 			break
 		}
-		cg, err := b.client.GetCallGraph(ctx, params.WorkspaceID, hit.QualifiedName, "forward", defaultCallGraphExpansionDepth)
+		cg, err := b.client.GetCallGraph(ctx, params.WorkspaceID, hit.QualifiedName, "forward", defaultCallGraphExpansionDepth, 0)
 		if err != nil {
 			slog.Warn("[CodeContextBuilder] call graph expansion failed",
 				"qname", hit.QualifiedName, "error", err)

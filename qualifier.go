@@ -116,3 +116,53 @@ func (q *JSQualifier) DiscoverRoot(projectPath string) (string, error) {
 	}
 	return filepath.Base(projectPath), nil
 }
+
+// PythonQualifier produces Python-style qualified names: "package.module.ClassName.method"
+type PythonQualifier struct{}
+
+func (q *PythonQualifier) Qualify(pkg, receiver, name, kind string) string {
+	if kind == "method" && receiver != "" {
+		return fmt.Sprintf("%s.%s.%s", pkg, receiver, name)
+	}
+	return fmt.Sprintf("%s.%s", pkg, name)
+}
+
+func (q *PythonQualifier) DiscoverRoot(projectPath string) (string, error) {
+	// Try pyproject.toml first
+	data, err := os.ReadFile(filepath.Join(projectPath, "pyproject.toml"))
+	if err == nil {
+		for _, line := range strings.Split(string(data), "\n") {
+			line = strings.TrimSpace(line)
+			if strings.HasPrefix(line, "name") {
+				parts := strings.SplitN(line, "=", 2)
+				if len(parts) == 2 {
+					name := strings.TrimSpace(parts[1])
+					name = strings.Trim(name, "\"'")
+					if name != "" {
+						return name, nil
+					}
+				}
+			}
+		}
+	}
+	// Try setup.py
+	data, err = os.ReadFile(filepath.Join(projectPath, "setup.py"))
+	if err == nil {
+		for _, line := range strings.Split(string(data), "\n") {
+			line = strings.TrimSpace(line)
+			idx := strings.Index(line, "name=")
+			if idx != -1 {
+				rest := line[idx+5:]
+				rest = strings.TrimSpace(rest)
+				rest = strings.TrimPrefix(rest, "=")
+				rest = strings.TrimSpace(rest)
+				name := strings.Trim(rest, "\"',")
+				if name != "" {
+					return name, nil
+				}
+			}
+		}
+	}
+	// Fallback to directory name
+	return filepath.Base(projectPath), nil
+}

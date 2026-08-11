@@ -22,8 +22,8 @@ func TestRegistry_LookupByExtension(t *testing.T) {
 		{".js", LangJavaScript, true},
 		{".jsx", LangJavaScript, true},
 		{".mjs", LangJavaScript, true},
+		{".py", LangPython, true},
 		{".txt", "", false},
-		{".py", "", false},
 		{".c", "", false},
 	}
 
@@ -70,6 +70,7 @@ func TestRegistry_RegisteredExtensions(t *testing.T) {
 	assert.Contains(t, exts, ".go")
 	assert.Contains(t, exts, ".rs")
 	assert.Contains(t, exts, ".js")
+	assert.Contains(t, exts, ".py")
 }
 
 // ── Walk + Filter Tests ──────────────────────────────────────────────

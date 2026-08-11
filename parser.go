@@ -8,6 +8,7 @@ import (
 	sitter "github.com/smacker/go-tree-sitter"
 	"github.com/smacker/go-tree-sitter/golang"
 	"github.com/smacker/go-tree-sitter/javascript"
+	"github.com/smacker/go-tree-sitter/python"
 	"github.com/smacker/go-tree-sitter/rust"
 )
 
@@ -18,6 +19,7 @@ const (
 	LangGo         Language = "go"
 	LangRust       Language = "rust"
 	LangJavaScript Language = "javascript"
+	LangPython     Language = "python"
 )
 
 // ParseResult holds the output of parsing a single file.
@@ -47,6 +49,8 @@ func NewParser(lang Language) (*Parser, error) {
 		tslang = rust.GetLanguage()
 	case LangJavaScript:
 		tslang = javascript.GetLanguage()
+	case LangPython:
+		tslang = python.GetLanguage()
 	default:
 		return nil, fmt.Errorf("unsupported language: %s", lang)
 	}
@@ -93,6 +97,8 @@ func DetectLanguage(ext string) (Language, bool) {
 		return LangRust, true
 	case ".js", ".jsx", ".mjs":
 		return LangJavaScript, true
+	case ".py", ".pyw":
+		return LangPython, true
 	default:
 		return "", false
 	}

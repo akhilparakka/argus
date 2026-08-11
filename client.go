@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"hash/fnv"
-	"log/slog"
 	"strings"
 
 	falkordb "github.com/FalkorDB/falkordb-go/v2"
@@ -29,7 +28,7 @@ func NewFalkorClient(addr, graphName string) (*FalkorClient, error) {
 	c := &FalkorClient{db: db, graph: g, name: graphName}
 
 	if err := c.Schema(); err != nil {
-		slog.Warn("failed to create indexes", "error", err)
+		return nil, fmt.Errorf("setup indexes: %w", err)
 	}
 
 	return c, nil
@@ -318,9 +317,12 @@ func (c *FalkorClient) SearchCodeBM25(_ context.Context, workspaceID, query, kin
 }
 
 // GetCallGraph traverses CALLS edges forward or reverse from a function.
-func (c *FalkorClient) GetCallGraph(_ context.Context, workspaceID, qualifiedName, direction string, depth int) (*CallGraph, error) {
+func (c *FalkorClient) GetCallGraph(_ context.Context, workspaceID, qualifiedName, direction string, depth int, maxResults int) (*CallGraph, error) {
 	if depth <= 0 || depth > 10 {
 		return nil, fmt.Errorf("GetCallGraph: depth must be 1-10, got %d", depth)
+	}
+	if maxResults <= 0 {
+		maxResults = 1000
 	}
 
 	var relPattern string
@@ -359,8 +361,8 @@ func (c *FalkorClient) GetCallGraph(_ context.Context, workspaceID, qualifiedNam
 		       r.line AS rel_line,
 		       startNode(r).qualified_name AS rel_src,
 		       endNode(r).qualified_name AS rel_dst
-		LIMIT 1000
-	`, relPattern)
+		LIMIT %d
+	`, relPattern, maxResults)
 
 	result, err := c.graph.Query(query, map[string]any{
 		"wid":   workspaceID,

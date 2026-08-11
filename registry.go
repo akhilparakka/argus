@@ -68,8 +68,17 @@ var JavaScriptPlugin = &LanguagePlugin{
 	Qualifier:  &JSQualifier{},
 }
 
+var PythonPlugin = &LanguagePlugin{
+	Name:       LangPython,
+	Extensions: []string{".py", ".pyw"},
+	NewParser:  func() (*Parser, error) { return NewParser(LangPython) },
+	NewExtractor: func() (*Extractor, error) { return NewExtractor(LangPython) },
+	Qualifier:  &PythonQualifier{},
+}
+
 func init() {
 	RegisterLanguage(GoPlugin)
 	RegisterLanguage(RustPlugin)
 	RegisterLanguage(JavaScriptPlugin)
+	RegisterLanguage(PythonPlugin)
 }

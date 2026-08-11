@@ -318,6 +318,8 @@ func buildSignature(name string, paramsNode, returnNode *sitter.Node, src []byte
 		b.WriteString("fn ")
 	case "javascript":
 		b.WriteString("function ")
+	case "python":
+		b.WriteString("def ")
 	default:
 		b.WriteString("func ")
 	}
@@ -330,6 +332,8 @@ func buildSignature(name string, paramsNode, returnNode *sitter.Node, src []byte
 	}
 	if returnNode != nil {
 		if lang == "rust" {
+			b.WriteString(" -> ")
+		} else if lang == "python" {
 			b.WriteString(" -> ")
 		} else {
 			b.WriteString(" ")
@@ -356,6 +360,10 @@ func isExportedForLang(name string, lang string) bool {
 	case "javascript":
 		// JS exports are via `export` keyword at the module level, not
 		// attached to individual declarations. We cannot determine it here.
+		return false
+	case "python":
+		// Python exports are module-level (via __all__ or imports), not
+		// declaration-level. We cannot determine it from the name alone.
 		return false
 	default:
 		c := name[0]
