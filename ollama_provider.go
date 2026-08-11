@@ -21,13 +21,24 @@ type OllamaProvider struct {
 	client  *http.Client
 }
 
+// normalizeOllamaBaseURL strips common API path suffixes from a user-pasted URL.
+func normalizeOllamaBaseURL(u string) string {
+	u = strings.TrimSuffix(u, "/")
+	for _, suffix := range []string{"/api/chat", "/v1/chat/completions", "/v1"} {
+		if strings.HasSuffix(u, suffix) {
+			u = strings.TrimSuffix(u, suffix)
+		}
+	}
+	return strings.TrimSuffix(u, "/")
+}
+
 // NewOllamaProvider creates an Ollama provider.
 // baseURL: e.g. "http://localhost:11434" or Ollama Cloud URL.
 // model: e.g. "qwen2.5-coder:14b".
 // apiKey: optional Bearer token for authenticated endpoints.
 func NewOllamaProvider(baseURL, model, apiKey string) *OllamaProvider {
 	return &OllamaProvider{
-		baseURL: strings.TrimSuffix(baseURL, "/"),
+		baseURL: normalizeOllamaBaseURL(baseURL),
 		model:   model,
 		apiKey:  apiKey,
 		client: &http.Client{
@@ -160,4 +171,34 @@ func (p *OllamaProvider) Stream(ctx context.Context, params LLMParams) (iter.Seq
 			yield(&LLMEvent{Type: LLMEventError, Error: fmt.Errorf("read: %w", err)})
 		}
 	}, nil
+}
+
+// PingOllama verifies the Ollama endpoint is reachable.
+// It checks the /api/tags endpoint (local) or simply that the base URL responds.
+// Model availability is checked at runtime when the user actually sends a chat request.
+func PingOllama(baseURL, apiKey string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	// Build ping URL: normalize then append /api/tags for Ollama instances.
+	url := normalizeOllamaBaseURL(baseURL) + "/api/tags"
+
+	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
+	if err != nil {
+		return fmt.Errorf("create request: %w", err)
+	}
+	if apiKey != "" {
+		req.Header.Set("Authorization", "Bearer "+apiKey)
+	}
+
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return fmt.Errorf("Ollama at %s unreachable: %w", baseURL, err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp.Body)
+		return fmt.Errorf("Ollama at %s returned %d: %s", baseURL, resp.StatusCode, string(body))
+	}
+	return nil
 }

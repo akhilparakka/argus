@@ -1,13 +1,13 @@
 services:
   # ── Required: FalkorDB (graph database) ──────────────────────────────
   # Argus stores all code nodes, edges, and vector embeddings here.
-  # Connects over Redis protocol. Default in Argus setup: localhost:6379
+  # Connects over Redis protocol. Default in Argus: localhost:6382
   falkordb:
     image: falkordb/falkordb:latest
     restart: always
     ports:
-      - "6379:6379"   # Redis-protocol port
-      - "8004:3000"   # FalkorDB Browser UI → http://localhost:8004
+      - "6382:6379"   # Redis-protocol port
+      - "8006:3000"   # FalkorDB Browser UI → http://localhost:8006
     volumes:
       - falkordb_data:/data
     healthcheck:
@@ -22,12 +22,12 @@ services:
   # ── Optional: Text Embeddings Inference ──────────────────────────────
   # Provides dense vector embeddings for semantic code search.
   # If omitted, Argus falls back to BM25 full-text search only.
-  # Set TEI_URL=http://localhost:8081 in Argus setup.
+  # Default in Argus: http://localhost:8085
   tei:
     image: ghcr.io/huggingface/text-embeddings-inference:cpu-1.8
     restart: always
     ports:
-      - "8081:80"
+      - "8085:80"
     volumes:
       - tei_data:/data
     command: --model-id BAAI/bge-base-en-v1.5 --auto-truncate
@@ -36,12 +36,12 @@ services:
 
   # ── Optional: Cross-Encoder Reranker ─────────────────────────────────
   # Reorders retrieval results by joint query relevance.
-  # Set RERANK_URL=http://localhost:8082 in Argus setup.
+  # Default in Argus: http://localhost:8086
   tei-reranker:
     image: ghcr.io/huggingface/text-embeddings-inference:cpu-1.8
     restart: always
     ports:
-      - "8082:80"
+      - "8086:80"
     volumes:
       - tei_reranker_data:/data
     command: --model-id cross-encoder/ms-marco-MiniLM-L-6-v2 --auto-truncate --max-client-batch-size 512

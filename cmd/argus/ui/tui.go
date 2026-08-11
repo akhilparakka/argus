@@ -51,6 +51,9 @@ type TUIModel struct {
 type TUIConfig struct {
 	CodebasePath string
 	WorkspaceID  string
+	LLMBaseURL   string
+	LLMModel     string
+	LLMAPIKey    string
 	RerankURL    string
 	RerankToken  string
 }
@@ -86,7 +89,13 @@ func (m TUIModel) startIndexing() tea.Cmd {
 	return func() tea.Msg {
 		indexCtx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 		defer cancel()
-		indexer, err := argus.NewIndexer(client, embedder, 8)
+		var opts []argus.IndexerOption
+		if cfg.LLMBaseURL != "" {
+			opts = append(opts, argus.WithProvider(
+				argus.NewOllamaProvider(cfg.LLMBaseURL, cfg.LLMModel, cfg.LLMAPIKey),
+			))
+		}
+		indexer, err := argus.NewIndexer(client, embedder, 8, opts...)
 		if err != nil {
 			return indexDoneMsg{result: nil, err: err}
 		}

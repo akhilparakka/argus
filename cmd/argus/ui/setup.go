@@ -4,15 +4,12 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 
 	"github.com/charmbracelet/bubbles/spinner"
 	"github.com/charmbracelet/bubbles/textinput"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
-
-	argus "github.com/akhilparakka/argus"
 )
 
 const banner = `
@@ -25,12 +22,12 @@ const banner = `
 `
 
 var (
-	colorAccent    = lipgloss.Color("#A78BFA")
-	colorMuted     = lipgloss.Color("#6B7280")
-	colorText      = lipgloss.Color("#E5E7EB")
-	colorCursor    = lipgloss.Color("#22D3EE")
-	colorError     = lipgloss.Color("#F87171")
-	colorOk        = lipgloss.Color("#34D399")
+	colorAccent   = lipgloss.Color("#A78BFA")
+	colorMuted    = lipgloss.Color("#6B7280")
+	colorText     = lipgloss.Color("#E5E7EB")
+	colorCursor   = lipgloss.Color("#22D3EE")
+	colorError    = lipgloss.Color("#F87171")
+	colorOk       = lipgloss.Color("#34D399")
 
 	bannerStyle = lipgloss.NewStyle().
 			Foreground(lipgloss.Color("#A78BFA")).
@@ -69,14 +66,10 @@ var (
 
 // SetupResult holds the config values collected from the interactive setup form.
 type SetupResult struct {
-	FalkorDBAddr string
-	GraphName    string
-	TEIURL       string
-	EmbeddingDim int
-	WorkspaceID  string
 	CodebasePath string
-	RerankURL    string
-	RerankToken  string
+	LLMBaseURL   string
+	LLMModel     string
+	LLMAPIKey    string
 }
 
 // field represents a single configuration question.
@@ -86,21 +79,7 @@ type field struct {
 	Placeholder string
 	Validate    func(string) error
 	Required    bool
-	AsyncCheck  func(string) tea.Cmd // returns a tea.Cmd that sends a validationMsg
 	Set         func(*SetupResult, string)
-}
-
-// validateMsg is sent back after an async connection check.
-type validateMsg struct {
-	idx   int
-	field string
-	err   error
-}
-
-// dimFetchMsg is sent back after fetching TEI dimension.
-type dimFetchMsg struct {
-	dim int
-	err error
 }
 
 var setupFields = []field{
@@ -125,100 +104,31 @@ var setupFields = []field{
 		Set: func(r *SetupResult, s string) { r.CodebasePath = s },
 	},
 	{
-		Label:       "Enter your FalkorDB Address.",
-		Hint:        "host:port for the FalkorDB graph database.",
-		Placeholder: "localhost:6379",
-		Required:    true,
-		Validate: func(s string) error {
-			if s == "" {
-				return fmt.Errorf("FalkorDB address is required")
-			}
-			return nil
-		},
-		AsyncCheck: func(addr string) tea.Cmd {
-			return func() tea.Msg {
-				if err := argus.PingFalkorDB(addr); err != nil {
-					return validateMsg{idx: 1, field: "FalkorDB", err: err}
-				}
-				return validateMsg{idx: 1, field: "FalkorDB", err: nil}
-			}
-		},
-		Set: func(r *SetupResult, s string) { r.FalkorDBAddr = s },
-	},
-	{
-		Label:       "Enter your Graph Name.",
-		Hint:        "Name of the graph inside FalkorDB.",
-		Placeholder: "argus",
-		Required:    true,
-		Validate: func(s string) error {
-			if s == "" {
-				return fmt.Errorf("graph name is required")
-			}
-			return nil
-		},
-		Set: func(r *SetupResult, s string) { r.GraphName = s },
-	},
-	{
-		Label:       "Enter your TEI URL.",
-		Hint:        "Text Embeddings Inference endpoint (required for semantic search).",
-		Placeholder: "http://localhost:8081",
-		Required:    true,
-		Validate: func(s string) error {
-			if s == "" {
-				return fmt.Errorf("TEI URL is required")
-			}
-			return nil
-		},
-		AsyncCheck: func(url string) tea.Cmd {
-			return func() tea.Msg {
-				if err := argus.PingTEI(url); err != nil {
-					return validateMsg{idx: 3, field: "TEI", err: err}
-				}
-				return validateMsg{idx: 3, field: "TEI", err: nil}
-			}
-		},
-		Set: func(r *SetupResult, s string) { r.TEIURL = s },
-	},
-	{
-		Label:       "Enter your Embedding Dimension.",
-		Hint:        "Auto-fetched from TEI. Adjust if needed.",
-		Placeholder: "768",
-		Required:    true,
-		Validate: func(s string) error {
-			if s == "" {
-				return fmt.Errorf("embedding dimension is required")
-			}
-			if _, err := strconv.Atoi(s); err != nil {
-				return fmt.Errorf("must be a number")
-			}
-			return nil
-		},
-		Set: func(r *SetupResult, s string) {
-			if d, err := strconv.Atoi(s); err == nil {
-				r.EmbeddingDim = d
-			}
-		},
-	},
-	{
-		Label:       "Enter your Workspace ID.",
-		Hint:        "Identifier for this workspace (optional, defaults to \"default\").",
-		Placeholder: "default",
+		Label:       "Enter your LLM Base URL.",
+		Hint:        "Base URL only (e.g. https://ollama.com/api/chat). Leave empty to disable chat.",
+		Placeholder: "http://localhost:11434",
 		Required:    false,
-		Set:         func(r *SetupResult, s string) { r.WorkspaceID = s },
+		Validate: func(s string) error {
+			if s != "" && !strings.HasPrefix(s, "http://") && !strings.HasPrefix(s, "https://") {
+				return fmt.Errorf("must start with http:// or https://")
+			}
+			return nil
+		},
+		Set: func(r *SetupResult, s string) { r.LLMBaseURL = s },
 	},
 	{
-		Label:       "Enter your Rerank URL.",
-		Hint:        "Cross-encoder reranking endpoint (optional).",
-		Placeholder: "http://localhost:8082",
+		Label:       "Enter your LLM Model.",
+		Hint:        "Model name for chat (optional, e.g. qwen2.5-coder:14b).",
+		Placeholder: "qwen2.5-coder:14b",
 		Required:    false,
-		Set:         func(r *SetupResult, s string) { r.RerankURL = s },
+		Set:         func(r *SetupResult, s string) { r.LLMModel = s },
 	},
 	{
-		Label:       "Enter your Rerank Token.",
-		Hint:        "Bearer token for rerank service (optional).",
+		Label:       "Enter your LLM API Key.",
+		Hint:        "Bearer token for the LLM endpoint (optional).",
 		Placeholder: "",
 		Required:    false,
-		Set:         func(r *SetupResult, s string) { r.RerankToken = s },
+		Set:         func(r *SetupResult, s string) { r.LLMAPIKey = s },
 	},
 }
 
@@ -227,24 +137,21 @@ var setupFields = []field{
 type setupModel struct {
 	result     *SetupResult
 	fields     []field
-	idx        int            // current field index
+	idx        int // current field index
 	input      textinput.Model
 	spinner    spinner.Model
 	width      int
 	height     int
 	lastError  string
-	statusMsg  string // ok / connecting / error
+	statusMsg  string // ok / error
 	quitting   bool
 	done       bool
-	checking   bool // true while async check is running
 }
 
 func initialSetupModel() setupModel {
 	result := &SetupResult{
-		FalkorDBAddr: "localhost:6379",
-		GraphName:    "argus",
-		EmbeddingDim: 768,
-		WorkspaceID:  "default",
+		LLMBaseURL: "https://ollama.com/api/chat",
+		LLMModel:   "gemma4:31b-cloud",
 	}
 
 	if cwd, err := os.Getwd(); err == nil {
@@ -283,24 +190,12 @@ func (m setupModel) newInputForField(i int) textinput.Model {
 			ti.SetValue(m.result.CodebasePath)
 		}
 	case 1:
-		if m.result.FalkorDBAddr != "" {
-			ti.SetValue(m.result.FalkorDBAddr)
+		if m.result.LLMBaseURL != "" {
+			ti.SetValue(m.result.LLMBaseURL)
 		}
 	case 2:
-		if m.result.GraphName != "" {
-			ti.SetValue(m.result.GraphName)
-		}
-	case 3:
-		if m.result.TEIURL != "" {
-			ti.SetValue(m.result.TEIURL)
-		}
-	case 4:
-		if m.result.EmbeddingDim != 0 {
-			ti.SetValue(strconv.Itoa(m.result.EmbeddingDim))
-		}
-	case 5:
-		if m.result.WorkspaceID != "" {
-			ti.SetValue(m.result.WorkspaceID)
+		if m.result.LLMModel != "" {
+			ti.SetValue(m.result.LLMModel)
 		}
 	}
 	return ti
@@ -315,10 +210,6 @@ func (m setupModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	switch msg := msg.(type) {
 	case tea.KeyMsg:
-		if m.checking {
-			return m, nil // block input while async check runs
-		}
-
 		switch msg.Type {
 		case tea.KeyEnter:
 			val := strings.TrimSpace(m.input.Value())
@@ -340,78 +231,28 @@ func (m setupModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.fields[m.idx].Set(m.result, val)
 			m.lastError = ""
 
-			// Async validation: start check, stay on field, show spinner
-			if m.fields[m.idx].AsyncCheck != nil {
-				m.checking = true
-				m.statusMsg = "Checking connection…"
-				return m, tea.Batch(m.spinner.Tick, m.fields[m.idx].AsyncCheck(val))
+			m.idx++
+			if m.idx >= len(m.fields) {
+				m.done = true
+				return m, tea.Quit
 			}
-
-			// Sync advance
-			m, cmd = advanceField(m)
-			return m, cmd
+			m.input = m.newInputForField(m.idx)
+			m.lastError = ""
+			m.statusMsg = ""
+			return m, textinput.Blink
 
 		case tea.KeyCtrlC, tea.KeyEsc:
 			m.quitting = true
 			return m, tea.Quit
 		}
 
-	case validateMsg:
-		m.checking = false
-		if msg.err != nil {
-			m.lastError = fmt.Sprintf("%s: %v", msg.field, msg.err)
-			m.statusMsg = ""
-			return m, nil // stay on same field, let user fix or retry
-		}
-		m.statusMsg = fmt.Sprintf("%s connected.", msg.field)
-		m.lastError = ""
-
-		// After TEI validates, kick off dimension fetch in background
-		var cmds []tea.Cmd
-		if msg.idx == 3 {
-			cmds = append(cmds, func() tea.Msg {
-				dim, err := argus.FetchTEIDimension(m.result.TEIURL)
-				return dimFetchMsg{dim: dim, err: err}
-			})
-		}
-		m, cmd = advanceField(m)
-		cmds = append(cmds, cmd)
-		return m, tea.Batch(cmds...)
-
-	case dimFetchMsg:
-		if msg.err == nil && msg.dim > 0 {
-			m.result.EmbeddingDim = msg.dim
-			// Pre-fill the dimension field if we're on it now
-			if m.idx == 4 {
-				m.input.SetValue(strconv.Itoa(msg.dim))
-			}
-		}
-		return m, nil
-
 	case tea.WindowSizeMsg:
 		m.width = msg.Width
 		m.height = msg.Height
 	}
 
-	if m.checking {
-		m.spinner, cmd = m.spinner.Update(msg)
-	} else {
-		m.input, cmd = m.input.Update(msg)
-	}
+	m.input, cmd = m.input.Update(msg)
 	return m, cmd
-}
-
-func advanceField(m setupModel) (setupModel, tea.Cmd) {
-	m.idx++
-	if m.idx >= len(m.fields) {
-		m.done = true
-		return m, tea.Quit
-	}
-	m.input = m.newInputForField(m.idx)
-	m.lastError = ""
-	m.statusMsg = ""
-	m.checking = false
-	return m, textinput.Blink
 }
 
 func (m setupModel) View() string {
@@ -424,15 +265,11 @@ func (m setupModel) View() string {
 
 	f := m.fields[m.idx]
 
-	// Hint / error / status area (between input and footer)
+	// Hint / error area
 	var mid string
 	switch {
-	case m.checking:
-		mid = spinnerStyle.Render(m.spinner.View()) + " " + hintStyle.Render(m.statusMsg)
 	case m.lastError != "":
 		mid = errorStyle.Render("✗ " + m.lastError)
-	case m.statusMsg != "":
-		mid = okStyle.Render("✓ " + m.statusMsg)
 	default:
 		mid = hintStyle.Render(f.Hint)
 	}
@@ -442,7 +279,7 @@ func (m setupModel) View() string {
 		lipgloss.Left,
 		bannerStyle.Render(banner),
 		"",
-		fieldLabelStyle.Render(f.Label),
+		fieldLabelStyle.Render(fmt.Sprintf("%s (%d/%d)", f.Label, m.idx+1, len(m.fields))),
 		"",
 		m.input.View(),
 		"",
@@ -450,7 +287,7 @@ func (m setupModel) View() string {
 	)
 
 	// ── Build the bottom footer ──────────────────────────────────────
-	configHint := fmt.Sprintf("This will be written in your global configuration:\n%s", configPath())
+	configHint := fmt.Sprintf("Config will be saved to %s", configPath())
 	bottom := lipgloss.JoinVertical(
 		lipgloss.Left,
 		footerStyle.Render(configHint),

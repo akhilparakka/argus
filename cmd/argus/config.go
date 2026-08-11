@@ -7,16 +7,21 @@ import (
 	"path/filepath"
 )
 
-// Config holds all settings needed to run argus.
+// Default service URLs matching docker-compose.yml.
+const (
+	DefaultFalkorDBAddr = "localhost:6382"
+	DefaultGraphName    = "argus"
+	DefaultTEIURL       = "http://localhost:8085"
+	DefaultRerankURL    = "http://localhost:8086"
+	DefaultWorkspaceID  = "default"
+)
+
+// Config holds user-specific settings persisted to disk.
 type Config struct {
-	FalkorDBAddr string `json:"falkordb_addr"`
-	GraphName    string `json:"graph_name"`
-	TEIURL       string `json:"tei_url"`
-	EmbeddingDim int    `json:"embedding_dim"`
-	WorkspaceID  string `json:"workspace_id"`
 	CodebasePath string `json:"codebase_path"`
-	RerankURL    string `json:"rerank_url"`
-	RerankToken  string `json:"rerank_token"`
+	LLMBaseURL   string `json:"llm_base_url"`
+	LLMModel     string `json:"llm_model"`
+	LLMAPIKey    string `json:"llm_api_key"`
 }
 
 func configDir() string {
