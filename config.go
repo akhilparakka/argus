@@ -1,0 +1,179 @@
+package argus
+
+import (
+	"context"
+	"fmt"
+	"log/slog"
+	"strings"
+)
+
+// Config holds all service configuration and tuning parameters for the Argus engine.
+type Config struct {
+	// Service URLs (required)
+	FalkorDBAddr string // e.g. "localhost:6382"
+	TEIURL       string // e.g. "http://localhost:8085"
+
+	// Graph name (default: "argus")
+	GraphName string
+
+	// Reranker (optional)
+	RerankURL   string
+	RerankToken string
+
+	// LLM (optional — only for chat synthesis and component enrichment)
+	LLMBaseURL string
+	LLMModel   string
+	LLMAPIKey  string
+
+	// Tuning
+	Workers        int // Indexer workers (default 8)
+	RRFK           int // RRF k parameter (default 60)
+	SemanticLimit  int // Semantic search result limit (default 20)
+	BM25Limit      int // BM25 search result limit (default 20)
+	CallGraphDepth int // BFS expansion depth (default 2)
+	ResultCap      int // Final result cap (default 30)
+
+	// Optional logger for indexer diagnostics
+	Logger *slog.Logger
+}
+
+// Engine is the fully wired Argus engine with indexing, retrieval, and chat.
+type Engine struct {
+	Client   *FalkorClient
+	Embedder Embedder
+	Indexer  *Indexer
+	Config   Config
+}
+
+// New creates a fully wired Engine from the given Config.
+// It connects to FalkorDB, creates an auto-detect TEI embedder, and builds an indexer.
+func New(cfg Config) (*Engine, error) {
+	if cfg.FalkorDBAddr == "" {
+		return nil, fmt.Errorf("argus.Config.FalkorDBAddr is required")
+	}
+	if cfg.TEIURL == "" {
+		return nil, fmt.Errorf("argus.Config.TEIURL is required")
+	}
+	if cfg.GraphName == "" {
+		cfg.GraphName = "argus"
+	}
+	if cfg.Workers <= 0 {
+		cfg.Workers = 8
+	}
+
+	client, err := NewFalkorClient(cfg.FalkorDBAddr, cfg.GraphName)
+	if err != nil {
+		return nil, fmt.Errorf("connect to FalkorDB: %w", err)
+	}
+
+	embedder, err := NewTEIEmbedderAuto(cfg.TEIURL)
+	if err != nil {
+		return nil, fmt.Errorf("create TEI embedder: %w", err)
+	}
+
+	var idxOpts []IndexerOption
+	if cfg.Logger != nil {
+		idxOpts = append(idxOpts, WithLogger(cfg.Logger))
+	}
+	if cfg.LLMBaseURL != "" {
+		llmProvider := NewOllamaProvider(cfg.LLMBaseURL, cfg.LLMModel, cfg.LLMAPIKey)
+		idxOpts = append(idxOpts, WithProvider(llmProvider))
+	}
+
+	indexer, err := NewIndexer(client, embedder, cfg.Workers, idxOpts...)
+	if err != nil {
+		return nil, fmt.Errorf("create indexer: %w", err)
+	}
+
+	return &Engine{
+		Client:   client,
+		Embedder: embedder,
+		Indexer:  indexer,
+		Config:   cfg,
+	}, nil
+}
+
+// Close cleans up all resources held by the Engine.
+func (e *Engine) Close() error {
+	var errs []string
+	if closer, ok := e.Embedder.(interface{ Close() error }); ok {
+		if err := closer.Close(); err != nil {
+			errs = append(errs, fmt.Sprintf("embedder: %v", err))
+		}
+	}
+	if err := e.Client.Close(); err != nil {
+		errs = append(errs, fmt.Sprintf("client: %v", err))
+	}
+	if len(errs) > 0 {
+		return fmt.Errorf("engine close: %s", strings.Join(errs, "; "))
+	}
+	return nil
+}
+
+// CodeChatResult is the output of a single code-chat query.
+type CodeChatResult struct {
+	Query   string
+	Answer  string
+	Sources []CodeNode
+	Error   string
+}
+
+// Ask runs the code retrieval pipeline and optionally calls the LLM to synthesize an answer.
+// If no LLM is configured, it returns the raw formatted context as the answer.
+func (e *Engine) Ask(ctx context.Context, query string, workspaceID string) (CodeChatResult, error) {
+	builder := NewCodeContextBuilder(e.Client, e.Embedder, e.Config.RerankURL, e.Config.RerankToken)
+
+	ctxResult, err := builder.Build(ctx, CodeContextBuilderParams{
+		Query:       query,
+		WorkspaceID: workspaceID,
+	})
+	if err != nil {
+		return CodeChatResult{}, fmt.Errorf("retrieval: %w", err)
+	}
+
+	result := CodeChatResult{
+		Query:   query,
+		Sources: ctxResult.Nodes,
+	}
+
+	if e.Config.LLMBaseURL == "" {
+		result.Answer = ctxResult.Content
+		return result, nil
+	}
+
+	llmProvider := NewOllamaProvider(e.Config.LLMBaseURL, e.Config.LLMModel, e.Config.LLMAPIKey)
+	userMsg := fmt.Sprintf("%s\n\n---\n\nUser question: %s", ctxResult.Content, query)
+
+	temp := float64(0.3)
+	stream, err := llmProvider.Stream(ctx, LLMParams{
+		Messages: []LLMMessage{
+			{Role: "system", Content: codeChatSystemPrompt},
+			{Role: "user", Content: userMsg},
+		},
+		Temperature: &temp,
+	})
+	if err != nil {
+		return CodeChatResult{}, fmt.Errorf("llm stream: %w", err)
+	}
+
+	var answer strings.Builder
+	for event := range stream {
+		if event.Type == LLMEventTextDelta {
+			answer.WriteString(event.Delta)
+		}
+		if event.Type == LLMEventError {
+			return CodeChatResult{}, fmt.Errorf("llm event error: %w", event.Error)
+		}
+	}
+
+	result.Answer = answer.String()
+	return result, nil
+}
+
+const codeChatSystemPrompt = `You are a Code Intelligence assistant. Answer questions about the codebase based ONLY on the provided CODE CONTEXT.
+
+Rules:
+- Use the code symbols (functions, structs, methods, interfaces) and their doc comments to answer.
+- Cite specific file paths and line numbers when relevant.
+- Be concise but thorough.
+- If the context doesn't contain enough information, say so honestly.`

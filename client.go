@@ -52,14 +52,14 @@ func PingFalkorDB(addr string) error {
 func NewFalkorClient(addr, graphName string) (*FalkorClient, error) {
 	db, err := falkordb.FalkorDBNew(&falkordb.ConnectionOption{Addr: addr})
 	if err != nil {
-		return nil, fmt.Errorf("connect to FalkorDB at %s: %w", addr, err)
+		return nil, ErrFalkorDBUnavailable{Addr: addr, Err: err}
 	}
 
 	g := db.SelectGraph(graphName)
 	c := &FalkorClient{db: db, graph: g, name: graphName}
 
 	if err := c.Schema(); err != nil {
-		return nil, fmt.Errorf("setup indexes: %w", err)
+		return nil, ErrFalkorDBUnavailable{Addr: addr, Err: err}
 	}
 
 	return c, nil

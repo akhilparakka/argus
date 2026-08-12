@@ -26,10 +26,10 @@ type TEIEmbedder struct {
 // dimension must match the model loaded in TEI and the FalkorDB vector index.
 func NewTEIEmbedder(baseURL string, dimension int) (*TEIEmbedder, error) {
 	if baseURL == "" {
-		return nil, fmt.Errorf("NewTEIEmbedder: baseURL is required")
+		return nil, ErrTEIUnavailable{URL: "", Err: fmt.Errorf("baseURL is empty")}
 	}
 	if dimension <= 0 {
-		return nil, fmt.Errorf("NewTEIEmbedder: dimension must be > 0, got %d", dimension)
+		return nil, ErrTEIUnavailable{URL: baseURL, Err: fmt.Errorf("dimension must be > 0, got %d", dimension)}
 	}
 	return &TEIEmbedder{
 		baseURL:   baseURL,
@@ -100,6 +100,14 @@ func (e *TEIEmbedder) Embed(ctx context.Context, texts []string) ([][]float32, e
 
 // Dimension returns the vector dimension this embedder produces.
 func (e *TEIEmbedder) Dimension() int { return e.dimension }
+
+// Close closes the HTTP client used by this embedder.
+func (e *TEIEmbedder) Close() error {
+	if e.httpClient != nil {
+		e.httpClient.CloseIdleConnections()
+	}
+	return nil
+}
 
 // FetchTEIDimension discovers the model's embedding dimension by sending a
 // single probe embedding request and measuring the returned vector length.

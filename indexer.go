@@ -5,7 +5,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
-	"io"
 	"io/fs"
 	"log/slog"
 	"os"
@@ -15,26 +14,6 @@ import (
 	"sync"
 	"time"
 )
-
-// logPath returns the path to the indexer log file.
-func logPath() string {
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return "argus-indexer.log"
-	}
-	dir := filepath.Join(home, ".argus")
-	os.MkdirAll(dir, 0755)
-	return filepath.Join(dir, "indexer.log")
-}
-
-// newFileLogger creates a logger that writes to ~/.argus/indexer.log.
-func newFileLogger() *slog.Logger {
-	f, err := os.OpenFile(logPath(), os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644)
-	if err != nil {
-		return slog.New(slog.NewTextHandler(io.Discard, nil))
-	}
-	return slog.New(slog.NewTextHandler(f, &slog.HandlerOptions{Level: slog.LevelDebug}))
-}
 
 // IndexerOption configures optional Indexer behavior.
 type IndexerOption func(*Indexer)
@@ -95,7 +74,7 @@ func NewIndexer(client *FalkorClient, embedder Embedder, workers int, opts ...In
 		client:   client,
 		embedder: embedder,
 		workers:  workers,
-		logger:   newFileLogger(),
+		logger:   nil,
 	}
 	for _, opt := range opts {
 		opt(idx)
