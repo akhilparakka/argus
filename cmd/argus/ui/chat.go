@@ -28,6 +28,16 @@ var (
 	cBorder    = lipgloss.Color("#3F3F46")
 )
 
+// chatBanner is the full Argus ASCII logo (same as setup wizard).
+const chatBanner = `
+   █████╗ ██████╗  ██████╗ ██╗   ██╗███████╗
+  ██╔══██╗██╔══██╗██╔════╝ ██║   ██║██╔════╝
+  ███████║██████╔╝██║  ███╗██║   ██║███████╗
+  ██╔══██║██╔══██╗██║   ██║██║   ██║╚════██║
+  ██║  ██║██║  ██║╚██████╔╝╚██████╔╝███████║
+  ╚═╝  ╚═╝╚═╝  ╚═╝ ╚═════╝  ╚═════╝ ╚══════╝
+`
+
 // ── Styles ─────────────────────────────────────────────────────────────
 
 var (
@@ -202,7 +212,7 @@ func (m ChatModel) welcomeText() string {
 
 	var b strings.Builder
 
-	b.WriteString(welcomeTitle.Render("Argus Code Intelligence"))
+	b.WriteString(welcomeTitle.Render(chatBanner))
 	b.WriteString("\n\n")
 
 	b.WriteString(welcomeBody.Width(contentWidth).Render(
