@@ -31,9 +31,8 @@ var (
 // ── Styles ─────────────────────────────────────────────────────────────
 
 var (
-	// Card uses background contrast instead of border to avoid visual clutter
+	// No background — use terminal default (dark). Padding only for spacing.
 	chatCardStyle = lipgloss.NewStyle().
-			Background(lipgloss.Color("#1C1C1F")).
 			Padding(1, 2).
 			MarginBottom(1)
 
