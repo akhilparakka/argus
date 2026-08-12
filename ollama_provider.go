@@ -42,7 +42,7 @@ func NewOllamaProvider(baseURL, model, apiKey string) *OllamaProvider {
 		model:   model,
 		apiKey:  apiKey,
 		client: &http.Client{
-			Timeout: 5 * time.Minute,
+			Timeout:   5 * time.Minute,
 			Transport: &http.Transport{DisableKeepAlives: true},
 		},
 	}
@@ -68,8 +68,8 @@ type ollamaChatOptions struct {
 
 // ollamaChatResponse is a single streaming line from /api/chat.
 type ollamaChatResponse struct {
-	Model     string `json:"model"`
-	Message   struct {
+	Model   string `json:"model"`
+	Message struct {
 		Role    string `json:"role"`
 		Content string `json:"content"`
 	} `json:"message"`

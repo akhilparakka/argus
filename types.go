@@ -10,7 +10,7 @@ type CodeNode struct {
 	UID           string    `json:"uid,omitempty"`
 	Name          string    `json:"name"`
 	QualifiedName string    `json:"qualified_name"`
-	Kind          string    `json:"kind"`       // function | method | struct | interface | file | package | component
+	Kind          string    `json:"kind"` // function | method | struct | interface | file | package | component
 	FilePath      string    `json:"file_path"`
 	StartLine     int       `json:"start_line"`
 	EndLine       int       `json:"end_line"`
@@ -21,17 +21,17 @@ type CodeNode struct {
 	WorkspaceID   string    `json:"workspace_id"`
 	DocComment    string    `json:"doc_comment"`
 	Role          string    `json:"role,omitempty"`
-	FileHash      string    `json:"file_hash,omitempty"`  // file nodes only
+	FileHash      string    `json:"file_hash,omitempty"` // file nodes only
 	IndexedAt     int64     `json:"indexed_at"`
 	Embedding     []float32 `json:"code_embedding,omitempty"`
-	Score         float64   `json:"score,omitempty"`      // search relevance score (not stored in DB)
+	Score         float64   `json:"score,omitempty"` // search relevance score (not stored in DB)
 }
 
 // CodeEdge represents a relationship between two code entities.
 type CodeEdge struct {
 	SourceUID string `json:"source_uid"`
 	TargetUID string `json:"target_uid"`
-	Type      string `json:"type"` // DEFINES | CALLS | IMPLEMENTS | IMPORTS | CONTAINS | PART_OF | HAS_METHOD
+	Type      string `json:"type"`           // DEFINES | CALLS | IMPLEMENTS | IMPORTS | CONTAINS | PART_OF | HAS_METHOD
 	Line      int    `json:"line,omitempty"` // for CALLS: line where call happens
 }
 
@@ -81,9 +81,9 @@ type Embedder interface {
 
 // CallGraph represents a function's call hierarchy.
 type CallGraph struct {
-	Root      string       `json:"root"`       // qualified_name
-	Direction string       `json:"direction"`  // forward | reverse
-	Depth     int          `json:"depth"`
-	Nodes     []CodeNode   `json:"nodes"`
-	Edges     []CodeEdge   `json:"edges"`
+	Root      string     `json:"root"`      // qualified_name
+	Direction string     `json:"direction"` // forward | reverse
+	Depth     int        `json:"depth"`
+	Nodes     []CodeNode `json:"nodes"`
+	Edges     []CodeEdge `json:"edges"`
 }

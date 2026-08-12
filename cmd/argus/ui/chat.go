@@ -15,57 +15,160 @@ import (
 	argus "github.com/akhilparakka/argus"
 )
 
-// queryResult stores one query and its results.
-type queryResult struct {
-	query   string
-	nodes   []argus.CodeNode
-	content string
+// ── Palette ──────────────────────────────────────────────────────────────
+
+var (
+	cAccent    = lipgloss.Color("#A78BFA")
+	cAccentDim = lipgloss.Color("#8B7FD4")
+	cText      = lipgloss.Color("#E5E7EB")
+	cMuted     = lipgloss.Color("#9CA3AF")
+	cDim       = lipgloss.Color("#6B7280")
+	cError     = lipgloss.Color("#F87171")
+	cSuccess   = lipgloss.Color("#34D399")
+	cBorder    = lipgloss.Color("#3F3F46")
+)
+
+// ── Styles ─────────────────────────────────────────────────────────────
+
+var (
+	chatCardStyle = lipgloss.NewStyle().
+			BorderStyle(lipgloss.RoundedBorder()).
+			BorderForeground(cBorder).
+			Padding(1, 2).
+			MarginBottom(1)
+
+	queryBadgeStyle = lipgloss.NewStyle().
+			Background(cAccent).
+			Foreground(lipgloss.Color("#0D0D0F")).
+			Padding(0, 1).
+			Bold(true).
+			MarginRight(1)
+
+	queryStyle = lipgloss.NewStyle().
+			Foreground(cAccent).
+			Bold(true)
+
+	answerStyle = lipgloss.NewStyle().
+			Foreground(cText).
+			MarginTop(1).
+			MarginBottom(1)
+
+	metaStyle = lipgloss.NewStyle().
+			Foreground(cDim).
+			MarginTop(1).
+			MarginBottom(1)
+
+	sourcePanelStyle = lipgloss.NewStyle().
+				BorderStyle(lipgloss.HiddenBorder()).
+				PaddingLeft(2).
+				MarginTop(1).
+				Foreground(cDim)
+
+	sourceKindStyle = lipgloss.NewStyle().
+			Foreground(cSuccess).
+			Bold(true)
+
+	sourceNameStyle = lipgloss.NewStyle().
+			Foreground(cAccentDim).
+			Bold(true)
+
+	chatInputStyle = lipgloss.NewStyle().
+			Border(lipgloss.RoundedBorder()).
+			BorderForeground(cBorder).
+			Padding(0, 1)
+
+	welcomeTitle = lipgloss.NewStyle().
+			Foreground(cAccent).
+			Bold(true).
+			MarginBottom(1)
+
+	welcomeBody = lipgloss.NewStyle().
+			Foreground(cMuted).
+			MarginBottom(1)
+
+	cmdKeyStyle = lipgloss.NewStyle().
+			Foreground(cAccentDim).
+			Bold(true)
+
+	cmdDescStyle = lipgloss.NewStyle().
+			Foreground(cDim)
+
+	chatErrorStyle = lipgloss.NewStyle().
+			Foreground(cError).
+			Bold(true)
+)
+
+// ── Markdown cleaner ───────────────────────────────────────────────────
+
+// stripMarkdown converts common markdown/LaTeX to plain text for terminal display.
+func stripMarkdown(s string) string {
+	replacements := []struct{ old, new string }{
+		{"### ", ""}, {"## ", ""}, {"# ", ""},
+		{"**", ""}, {"*", "• "},
+		{"|", " | "},
+		{"\\rightarrow", "→"}, {"\\leftarrow", "←"},
+		{"```", ""}, {"`", ""},
+	}
+	for _, r := range replacements {
+		s = strings.ReplaceAll(s, r.old, r.new)
+	}
+	// Collapse multiple blank lines
+	for strings.Contains(s, "\n\n\n") {
+		s = strings.ReplaceAll(s, "\n\n\n", "\n\n")
+	}
+	return s
 }
 
-// queryResultMsg is sent when a query completes.
-type queryResultMsg struct {
-	result queryResult
+// ── Messages ───────────────────────────────────────────────────────────
+
+type chatResultMsg struct {
+	result ChatResult
 	err    error
 }
 
-// ChatModel is the left pane: text input at bottom + scrollable results viewport.
+// ChatModel is the chat pane.
 type ChatModel struct {
-	input    textinput.Model
-	viewport viewport.Model
-	history  []queryResult
-	loading  bool
-	spinner  spinner.Model
-	builder  *argus.CodeContextBuilder
+	input     textinput.Model
+	viewport  viewport.Model
+	history   []ChatResult
+	expanded  map[int]bool // which cards have sources expanded
+	loading   bool
+	spinner   spinner.Model
+	engine    *ChatEngine
 	workspace string
-	width    int
-	height   int
-	ready    bool
+	width     int
+	height    int
+	ready     bool
 }
 
-// NewChatModel creates a new chat pane.
-func NewChatModel(builder *argus.CodeContextBuilder, workspace string) ChatModel {
+func NewChatModel(engine *ChatEngine, workspace string) ChatModel {
 	ti := textinput.New()
 	ti.Placeholder = "Ask about the codebase..."
 	ti.Focus()
 	ti.CharLimit = 2000
+	ti.Prompt = "> "
+	ti.PromptStyle = lipgloss.NewStyle().Foreground(cAccent)
+	ti.TextStyle = lipgloss.NewStyle().Foreground(cText)
+	ti.PlaceholderStyle = lipgloss.NewStyle().Foreground(cDim)
 
 	sp := spinner.New()
 	sp.Spinner = spinner.Dot
+	sp.Style = lipgloss.NewStyle().Foreground(cAccent)
 
 	return ChatModel{
 		input:     ti,
 		spinner:   sp,
-		builder:   builder,
+		engine:    engine,
 		workspace: workspace,
+		expanded:  make(map[int]bool),
 	}
 }
 
-// SetSize sets the chat pane dimensions and initializes/resizes the viewport.
 func (m *ChatModel) SetSize(w, h int) {
 	m.width = w
 	m.height = h
 
-	inputHeight := 3 // input line + borders
+	inputHeight := 3
 	vpHeight := h - inputHeight
 	if vpHeight < 1 {
 		vpHeight = 1
@@ -80,32 +183,53 @@ func (m *ChatModel) SetSize(w, h int) {
 		m.viewport.Height = vpHeight
 	}
 
-	m.input.Width = w - 4
+	m.input.Width = w - 6
 }
 
 func (m ChatModel) welcomeText() string {
+	contentWidth := m.width - 8
+	if contentWidth < 20 {
+		contentWidth = 20
+	}
+
 	var b strings.Builder
-	b.WriteString("Welcome to Argus Code Search\n")
-	b.WriteString(strings.Repeat("-", 40) + "\n\n")
-	b.WriteString("Type a question about your codebase and press Enter.\n\n")
-	b.WriteString("Examples:\n")
-	b.WriteString("  How does authentication work?\n")
-	b.WriteString("  What does the Indexer do?\n")
-	b.WriteString("  Show me the retrieval pipeline\n")
+
+	b.WriteString(welcomeTitle.Render("Argus Code Intelligence"))
+	b.WriteString("\n\n")
+
+	b.WriteString(welcomeBody.Width(contentWidth).Render(
+		"Ask a question about your codebase. The AI retrieves relevant symbols and synthesizes an answer.",
+	))
+	b.WriteString("\n\n")
+
+	b.WriteString(welcomeBody.Render("Commands:"))
+	b.WriteString("\n")
+
+	cmds := []struct{ key, desc string }{
+		{"/code <query>", "search code symbols"},
+		{"/components", "list detected components"},
+		{"/callgraph <func>", "show call graph"},
+		{"/stats", "code graph stats"},
+	}
+
+	for _, c := range cmds {
+		key := cmdKeyStyle.Render(fmt.Sprintf("%-18s", c.key))
+		desc := cmdDescStyle.Render(c.desc)
+		b.WriteString(fmt.Sprintf("  %s %s\n", key, desc))
+	}
+
 	return b.String()
 }
 
-// Init returns the initial command (spinner tick).
 func (m ChatModel) Init() tea.Cmd {
 	return m.spinner.Tick
 }
 
-// Update handles messages for the chat pane.
 func (m ChatModel) Update(msg tea.Msg) (ChatModel, tea.Cmd) {
 	var cmds []tea.Cmd
 
 	switch msg := msg.(type) {
-	case queryResultMsg:
+	case chatResultMsg:
 		m.loading = false
 		if msg.err != nil {
 			m.appendError(msg.err)
@@ -125,7 +249,19 @@ func (m ChatModel) Update(msg tea.Msg) (ChatModel, tea.Cmd) {
 
 	case tea.KeyMsg:
 		if m.loading {
-			return m, nil // ignore input while loading
+			if msg.Type == tea.KeyCtrlC {
+				return m, tea.Quit
+			}
+			return m, nil
+		}
+		// Toggle sources with Ctrl+e (won't conflict with typing 'e')
+		if msg.String() == "ctrl+e" {
+			if len(m.history) > 0 {
+				lastIdx := len(m.history) - 1
+				m.expanded[lastIdx] = !m.expanded[lastIdx]
+				m.rebuildViewport()
+			}
+			return m, nil
 		}
 		switch msg.Type {
 		case tea.KeyEnter:
@@ -140,7 +276,7 @@ func (m ChatModel) Update(msg tea.Msg) (ChatModel, tea.Cmd) {
 		}
 	}
 
-	// Forward to input and viewport
+	// Forward to input and viewport (viewport handles scroll keys naturally)
 	if !m.loading {
 		var cmd tea.Cmd
 		m.input, cmd = m.input.Update(msg)
@@ -155,55 +291,122 @@ func (m ChatModel) Update(msg tea.Msg) (ChatModel, tea.Cmd) {
 }
 
 func (m *ChatModel) executeQuery(query string) tea.Cmd {
-	builder := m.builder
+	engine := m.engine
 	ws := m.workspace
 	return func() tea.Msg {
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 		defer cancel()
-		result, err := builder.Build(ctx, argus.CodeContextBuilderParams{
-			Query:       query,
-			WorkspaceID: ws,
-		})
-		if err != nil {
-			return queryResultMsg{err: err}
-		}
-		return queryResultMsg{
-			result: queryResult{
-				query:   query,
-				nodes:   result.Nodes,
-				content: result.Content,
-			},
-		}
+		result, err := engine.Ask(ctx, query, ws)
+		return chatResultMsg{result: result, err: err}
 	}
 }
 
 func (m *ChatModel) appendError(err error) {
-	m.history = append(m.history, queryResult{
-		query:   "(error)",
-		content: fmt.Sprintf("Error: %v", err),
+	m.history = append(m.history, ChatResult{
+		Query: "(error)",
+		Error: err.Error(),
 	})
 }
+
+// ── Rendering ──────────────────────────────────────────────────────────
 
 func (m *ChatModel) rebuildViewport() {
 	var b strings.Builder
 	b.WriteString(m.welcomeText())
-
-	queryStyle := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("4"))
-	dimStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("8"))
-
-	for _, r := range m.history {
-		b.WriteString("\n" + queryStyle.Render("> "+r.query) + "\n")
-		if len(r.nodes) > 0 {
-			b.WriteString(dimStyle.Render(fmt.Sprintf("  %d symbols found", len(r.nodes))) + "\n")
-		}
-		b.WriteString(r.content + "\n")
-		b.WriteString(strings.Repeat("-", 40) + "\n")
+	for i, r := range m.history {
+		b.WriteString(m.renderCard(i, r))
 	}
-
 	m.viewport.SetContent(b.String())
 }
 
-// View renders the chat pane.
+func (m *ChatModel) renderCard(idx int, r ChatResult) string {
+	isExpanded := m.expanded[idx]
+
+	innerW := m.width - 8
+	if innerW < 10 {
+		innerW = 10
+	}
+
+	// Header: badge + query
+	badge := queryBadgeStyle.Render(fmt.Sprintf("Q%d", idx+1))
+	query := queryStyle.Width(innerW - lipgloss.Width(badge) - 1).Render(r.Query)
+	header := lipgloss.JoinHorizontal(lipgloss.Left, badge, " ", query)
+
+	// Meta line with toggle hint
+	var meta string
+	if len(r.Sources) > 0 {
+		srcCount := fmt.Sprintf("%d sources", len(r.Sources))
+		hint := " [ctrl+e: expand]"
+		if isExpanded {
+			hint = " [ctrl+e: collapse]"
+		}
+		meta = metaStyle.Render(srcCount + hint)
+	}
+
+	// Body (markdown cleaned)
+	var body string
+	if r.Error != "" {
+		body = chatErrorStyle.Width(innerW).Render("Error: " + r.Error)
+	} else {
+		cleaned := stripMarkdown(r.Answer)
+		body = answerStyle.Width(innerW).Render(cleaned)
+	}
+
+	// Sources (expandable, NOT in main chat space by default)
+	var sources string
+	if isExpanded && len(r.Sources) > 0 {
+		var sb strings.Builder
+		for _, src := range r.Sources {
+			sb.WriteString(m.renderSource(src, innerW-2))
+			sb.WriteString("\n")
+		}
+		sources = sourcePanelStyle.Render(sb.String())
+	}
+
+	// Assemble card content
+	parts := []string{header}
+	if meta != "" {
+		parts = append(parts, meta)
+	}
+	parts = append(parts, "", body)
+	if sources != "" {
+		parts = append(parts, sources)
+	}
+	content := lipgloss.JoinVertical(lipgloss.Left, parts...)
+
+	return chatCardStyle.Width(m.width - 4).Render(content)
+}
+
+func (m *ChatModel) renderSource(src argus.CodeNode, width int) string {
+	path := fmt.Sprintf("%s:%d", src.FilePath, src.StartLine)
+	line := lipgloss.JoinHorizontal(lipgloss.Left,
+		sourceKindStyle.Render(fmt.Sprintf("[%s]", src.Kind)),
+		" ",
+		sourceNameStyle.Render(src.Name),
+		"  ",
+		lipgloss.NewStyle().Foreground(cDim).Render(path),
+	)
+
+	var extra []string
+	if src.Signature != "" {
+		sig := lipgloss.NewStyle().Foreground(cDim).Width(width - 4).Render(src.Signature)
+		extra = append(extra, "  "+sig)
+	}
+	if src.DocComment != "" {
+		doc := src.DocComment
+		if len(doc) > 100 {
+			doc = doc[:100] + "..."
+		}
+		docLine := lipgloss.NewStyle().Foreground(cDim).Width(width - 4).Render(doc)
+		extra = append(extra, "  "+docLine)
+	}
+
+	if len(extra) > 0 {
+		return line + "\n" + strings.Join(extra, "\n")
+	}
+	return line
+}
+
 func (m ChatModel) View() string {
 	if !m.ready {
 		return "Initializing..."
@@ -213,16 +416,12 @@ func (m ChatModel) View() string {
 
 	var inputLine string
 	if m.loading {
-		inputLine = m.spinner.View() + " Searching..."
+		inputLine = m.spinner.View() + "  Thinking..."
 	} else {
 		inputLine = m.input.View()
 	}
 
-	inputBox := lipgloss.NewStyle().
-		Border(lipgloss.RoundedBorder()).
-		BorderForeground(lipgloss.Color("8")).
-		Width(m.width - 2).
-		Render(inputLine)
+	inputBox := chatInputStyle.Width(m.width - 2).Render(inputLine)
 
 	return lipgloss.JoinVertical(lipgloss.Left, vpView, inputBox)
 }

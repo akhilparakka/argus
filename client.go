@@ -606,6 +606,164 @@ func formatVecf32(v []float32) string {
 	return "vecf32([" + strings.Join(parts, ",") + "])"
 }
 
+const (
+	defaultNodeBatchSize = 50
+	defaultEdgeBatchSize = 200
+)
+
+// UpsertCodeNodeBatch creates or updates multiple :Code nodes in batches.
+// Returns the UID for each node in the same order as the input slice.
+func (c *FalkorClient) UpsertCodeNodeBatch(_ context.Context, nodes []CodeNode) ([]string, error) {
+	if len(nodes) == 0 {
+		return nil, nil
+	}
+
+	var allUIDs []string
+	for i := 0; i < len(nodes); i += defaultNodeBatchSize {
+		end := i + defaultNodeBatchSize
+		if end > len(nodes) {
+			end = len(nodes)
+		}
+		uids, err := c.upsertNodeChunk(nodes[i:end])
+		if err != nil {
+			return nil, fmt.Errorf("upsert batch %d-%d: %w", i, end, err)
+		}
+		allUIDs = append(allUIDs, uids...)
+	}
+	return allUIDs, nil
+}
+
+func (c *FalkorClient) upsertNodeChunk(nodes []CodeNode) ([]string, error) {
+	query := `
+		UNWIND $batch AS item
+		MERGE (c:Code {
+			workspace_id: item.wid,
+			file_path: item.path,
+			qualified_name: item.qname,
+			kind: item.kind
+		})
+		ON CREATE SET
+			c.name = item.name,
+			c.start_line = item.start,
+			c.end_line = item.end,
+			c.signature = item.sig,
+			c.receiver = item.recv,
+			c.language = item.lang,
+			c.is_exported = item.exported,
+			c.doc_comment = item.doc,
+			c.role = item.role,
+			c.file_hash = item.hash,
+			c.indexed_at = item.indexed,
+			c.code_embedding = vecf32(item.embedding)
+		ON MATCH SET
+			c.name = item.name,
+			c.start_line = item.start,
+			c.end_line = item.end,
+			c.signature = item.sig,
+			c.doc_comment = item.doc,
+			c.role = item.role,
+			c.file_hash = item.hash,
+			c.indexed_at = item.indexed,
+			c.code_embedding = vecf32(item.embedding)
+		RETURN toString(id(c)) AS uid
+	`
+
+	batch := make([]any, len(nodes))
+	for i, node := range nodes {
+		batch[i] = map[string]any{
+			"wid":       node.WorkspaceID,
+			"path":      node.FilePath,
+			"qname":     node.QualifiedName,
+			"kind":      node.Kind,
+			"name":      node.Name,
+			"start":     node.StartLine,
+			"end":       node.EndLine,
+			"sig":       node.Signature,
+			"recv":      node.Receiver,
+			"lang":      node.Language,
+			"exported":  node.IsExported,
+			"doc":       node.DocComment,
+			"role":      node.Role,
+			"hash":      node.FileHash,
+			"indexed":   node.IndexedAt,
+			"embedding": float32SliceToAny(node.Embedding),
+		}
+	}
+
+	result, err := c.graph.Query(query, map[string]any{"batch": batch}, nil)
+	if err != nil {
+		return nil, fmt.Errorf("batch upsert: %w", err)
+	}
+
+	var uids []string
+	for result.Next() {
+		uids = append(uids, getString(result.Record(), "uid"))
+	}
+	if len(uids) != len(nodes) {
+		return nil, fmt.Errorf("batch upsert: expected %d UIDs, got %d", len(nodes), len(uids))
+	}
+	return uids, nil
+}
+
+// CreateCodeEdgeBatch creates multiple edges in batches, grouped by edge type.
+func (c *FalkorClient) CreateCodeEdgeBatch(_ context.Context, edges []CodeEdge) error {
+	if len(edges) == 0 {
+		return nil
+	}
+
+	// Group by edge type (relationship types must be literals in Cypher)
+	groups := make(map[string][]CodeEdge)
+	for _, e := range edges {
+		groups[e.Type] = append(groups[e.Type], e)
+	}
+
+	for edgeType, group := range groups {
+		for i := 0; i < len(group); i += defaultEdgeBatchSize {
+			end := i + defaultEdgeBatchSize
+			if end > len(group) {
+				end = len(group)
+			}
+			if err := c.createEdgeChunk(edgeType, group[i:end]); err != nil {
+				return fmt.Errorf("batch %s edges %d-%d: %w", edgeType, i, end, err)
+			}
+		}
+	}
+	return nil
+}
+
+func (c *FalkorClient) createEdgeChunk(edgeType string, edges []CodeEdge) error {
+	query := fmt.Sprintf(`
+		UNWIND $edges AS e
+		MATCH (src:Code), (dst:Code)
+		WHERE id(src) = toInteger(e.src) AND id(dst) = toInteger(e.dst)
+		MERGE (src)-[r:%s]->(dst)
+		SET r.line = e.line
+	`, edgeType)
+
+	batch := make([]any, len(edges))
+	for i, e := range edges {
+		batch[i] = map[string]any{
+			"src":  e.SourceUID,
+			"dst":  e.TargetUID,
+			"line": e.Line,
+		}
+	}
+
+	_, err := c.graph.Query(query, map[string]any{"edges": batch}, nil)
+	return err
+}
+
+func float32SliceToAny(v []float32) []any {
+	if len(v) == 0 {
+		return []any{}
+	}
+	out := make([]any, len(v))
+	for i, f := range v {
+		out[i] = float64(f)
+	}
+	return out
+}
+
 func codeNodeFromRecord(r interface{ Get(string) (any, bool) }) CodeNode {
 	return CodeNode{
 		UID:           getString(r, "uid"),

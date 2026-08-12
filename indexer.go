@@ -9,11 +9,32 @@ import (
 	"io/fs"
 	"log/slog"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
 	"time"
 )
+
+// logPath returns the path to the indexer log file.
+func logPath() string {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "argus-indexer.log"
+	}
+	dir := filepath.Join(home, ".argus")
+	os.MkdirAll(dir, 0755)
+	return filepath.Join(dir, "indexer.log")
+}
+
+// newFileLogger creates a logger that writes to ~/.argus/indexer.log.
+func newFileLogger() *slog.Logger {
+	f, err := os.OpenFile(logPath(), os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644)
+	if err != nil {
+		return slog.New(slog.NewTextHandler(io.Discard, nil))
+	}
+	return slog.New(slog.NewTextHandler(f, &slog.HandlerOptions{Level: slog.LevelDebug}))
+}
 
 // IndexerOption configures optional Indexer behavior.
 type IndexerOption func(*Indexer)
@@ -32,7 +53,7 @@ func WithLogger(l *slog.Logger) IndexerOption {
 // Indexer orchestrates code indexing: walk → parse → extract → qualify → embed → store.
 type Indexer struct {
 	client   *FalkorClient
-	embedder Embedder     // required for semantic search
+	embedder Embedder    // required for semantic search
 	provider LLMProvider // optional — enables LLM component enrichment
 	workers  int
 	logger   *slog.Logger // optional — nil means silent
@@ -74,7 +95,7 @@ func NewIndexer(client *FalkorClient, embedder Embedder, workers int, opts ...In
 		client:   client,
 		embedder: embedder,
 		workers:  workers,
-		logger:   slog.New(slog.NewTextHandler(io.Discard, nil)),
+		logger:   newFileLogger(),
 	}
 	for _, opt := range opts {
 		opt(idx)
@@ -84,15 +105,20 @@ func NewIndexer(client *FalkorClient, embedder Embedder, workers int, opts ...In
 
 // defaultIgnoreDirs are directories always skipped during indexing.
 var defaultIgnoreDirs = map[string]bool{
-	".git":        true,
-	"vendor":      true,
-	"node_modules": true,
-	"target":      true,
-	"dist":        true,
-	"build":       true,
-	"__pycache__": true,
-	".next":       true,
-	".nuxt":       true,
+	".git":          true,
+	"vendor":        true,
+	"node_modules":  true,
+	"target":        true,
+	"dist":          true,
+	"build":         true,
+	"__pycache__":   true,
+	".next":         true,
+	".nuxt":         true,
+	".venv":         true,
+	"venv":          true,
+	"env":           true,
+	".env":          true,
+	"site-packages": true,
 }
 
 // testFileSuffixes are test file patterns skipped during indexing.
@@ -116,15 +142,19 @@ type fileEntry struct {
 func (idx *Indexer) Index(ctx context.Context, req IndexRequest) (*IndexResult, error) {
 	start := time.Now()
 	result := &IndexResult{}
+	idx.logger.Info("indexing started", "path", req.Path, "workspace", req.WorkspaceID)
 
 	// 1. Discover language roots (module paths)
 	roots := idx.discoverRoots(req.Path)
+	idx.logger.Info("phase 1: discover roots done", "elapsed", time.Since(start))
 
 	// 2. Walk directory and collect files
 	files, err := idx.walkDirectory(req)
 	if err != nil {
 		return nil, fmt.Errorf("walk directory: %w", err)
 	}
+
+	idx.logger.Info("phase 2: walk directory done", "files", len(files), "elapsed", time.Since(start))
 
 	if len(files) == 0 {
 		result.Duration = time.Since(start)
@@ -173,7 +203,11 @@ func (idx *Indexer) Index(ctx context.Context, req IndexRequest) (*IndexResult, 
 		}
 	}
 
+	idx.logger.Info("phase 3-4: hash check + stale deletion done",
+		"total_files", len(files), "changed_files", len(changedFiles), "elapsed", time.Since(start))
+
 	if len(changedFiles) == 0 {
+		idx.logger.Info("no changed files, skipping reindex")
 		result.Duration = time.Since(start)
 		return result, nil
 	}
@@ -278,8 +312,10 @@ func (idx *Indexer) Index(ctx context.Context, req IndexRequest) (*IndexResult, 
 		}()
 	}
 	wg.Wait()
+	idx.logger.Info("phase 5: parse + extract done",
+		"extracted_files", len(extracted), "elapsed", time.Since(start))
 
-	// 6. Embed (required — embedder is never nil)
+	// 6. Embed (parallel workers — embedder is never nil)
 	// Skip file and component nodes — they have no meaningful code to embed.
 	var allSymbols []*CodeNode
 	for i := range extracted {
@@ -298,7 +334,7 @@ func (idx *Indexer) Index(ctx context.Context, req IndexRequest) (*IndexResult, 
 			texts[i] = describeForEmbedding(sym)
 		}
 
-		embeddings, err := idx.embedder.Embed(ctx, texts)
+		embeddings, err := embedParallel(ctx, idx.embedder, texts, 4)
 		if err != nil {
 			result.Errors = append(result.Errors, fmt.Errorf("embed: %w", err))
 		} else if len(embeddings) != len(allSymbols) {
@@ -310,16 +346,24 @@ func (idx *Indexer) Index(ctx context.Context, req IndexRequest) (*IndexResult, 
 		}
 	}
 
-	// 7. Store in FalkorDB
+	idx.logger.Info("phase 6: embedding done",
+		"symbols_embedded", len(allSymbols), "elapsed", time.Since(start))
+
+	// 7. Store in FalkorDB (batch upsert)
 	now := time.Now().Unix()
 
-	symbolsByName := make(map[string][]storedSymbol)
+	type pendingNode struct {
+		relPath string
+		isFile  bool
+	}
+
+	var allPendingNodes []CodeNode
+	var pendingMeta []pendingNode
 	fileIndex := make(map[string]*fileData)
-	uidByQName := make(map[string]string) // qualified_name → UID cache
 
 	for _, ef := range extracted {
-		// Create file node
-		fileNode := CodeNode{
+		// File node
+		allPendingNodes = append(allPendingNodes, CodeNode{
 			Name:          filepath.Base(ef.relPath),
 			QualifiedName: "file:" + ef.relPath,
 			Kind:          "file",
@@ -328,122 +372,149 @@ func (idx *Indexer) Index(ctx context.Context, req IndexRequest) (*IndexResult, 
 			WorkspaceID:   req.WorkspaceID,
 			FileHash:      ef.hash,
 			IndexedAt:     now,
-		}
+		})
+		pendingMeta = append(pendingMeta, pendingNode{relPath: ef.relPath, isFile: true})
 
-		fileUID, err := idx.client.UpsertCodeNode(ctx, fileNode)
-		if err != nil {
-			result.Errors = append(result.Errors, fmt.Errorf("upsert file node %s: %w", ef.relPath, err))
-			continue
-		}
-		result.NodesCreated++
-
-		fd := &fileData{calls: ef.result.Calls}
-
-		// Create symbol nodes + DEFINES edges
+		// Symbol nodes
 		for _, sym := range ef.result.Symbols {
 			sym.IndexedAt = now
-			symUID, err := idx.client.UpsertCodeNode(ctx, sym)
-			if err != nil {
-				result.Errors = append(result.Errors, fmt.Errorf("upsert symbol %s: %w", sym.QualifiedName, err))
-				continue
-			}
-			result.NodesCreated++
-			uidByQName[sym.QualifiedName] = symUID
-
-			ss := storedSymbol{
-				uid:       symUID,
-				name:      sym.Name,
-				kind:      sym.Kind,
-				filePath:  ef.relPath,
-				startLine: sym.StartLine,
-				endLine:   sym.EndLine,
-			}
-			symbolsByName[sym.Name] = append(symbolsByName[sym.Name], ss)
-			fd.symbols = append(fd.symbols, ss)
-
-			// DEFINES edge: file → symbol
-			edge := CodeEdge{
-				SourceUID: fileUID,
-				TargetUID: symUID,
-				Type:      "DEFINES",
-			}
-			if err := idx.client.CreateCodeEdge(ctx, edge); err != nil {
-				result.Errors = append(result.Errors, fmt.Errorf("create DEFINES edge: %w", err))
-				continue
-			}
-			result.EdgesCreated++
+			allPendingNodes = append(allPendingNodes, sym)
+			pendingMeta = append(pendingMeta, pendingNode{relPath: ef.relPath, isFile: false})
 		}
 
-		fileIndex[ef.relPath] = fd
+		fileIndex[ef.relPath] = &fileData{calls: ef.result.Calls}
 		result.FilesProcessed++
 	}
 
-	// 7b. Resolve CALLS edges
+	// Batch upsert all nodes
+	uids, err := idx.client.UpsertCodeNodeBatch(ctx, allPendingNodes)
+	if err != nil {
+		return nil, fmt.Errorf("batch upsert nodes: %w", err)
+	}
+	result.NodesCreated += len(uids)
+
+	// Map UIDs back and build edge data structures
+	symbolsByName := make(map[string][]storedSymbol)
+	uidByQName := make(map[string]string)
+	fileUIDs := make(map[string]string)
+
+	for i, meta := range pendingMeta {
+		uid := uids[i]
+		node := allPendingNodes[i]
+
+		if meta.isFile {
+			fileUIDs[meta.relPath] = uid
+		} else {
+			uidByQName[node.QualifiedName] = uid
+			ss := storedSymbol{
+				uid:       uid,
+				name:      node.Name,
+				kind:      node.Kind,
+				filePath:  meta.relPath,
+				startLine: node.StartLine,
+				endLine:   node.EndLine,
+			}
+			symbolsByName[node.Name] = append(symbolsByName[node.Name], ss)
+			fd := fileIndex[meta.relPath]
+			fd.symbols = append(fd.symbols, ss)
+		}
+	}
+
+	// Build DEFINES edges (file → each symbol in that file)
+	var allEdges []CodeEdge
+	for i, meta := range pendingMeta {
+		if meta.isFile {
+			continue
+		}
+		allEdges = append(allEdges, CodeEdge{
+			SourceUID: fileUIDs[meta.relPath],
+			TargetUID: uids[i],
+			Type:      "DEFINES",
+		})
+	}
+
+	// Resolve and append CALLS edges
 	callEdges := resolveCallEdges(fileIndex, symbolsByName)
-	for _, edge := range callEdges {
-		if err := idx.client.CreateCodeEdge(ctx, edge); err != nil {
-			result.Errors = append(result.Errors, fmt.Errorf("create CALLS edge: %w", err))
-			continue
-		}
-		result.EdgesCreated++
+	allEdges = append(allEdges, callEdges...)
+
+	// Batch create all edges
+	if err := idx.client.CreateCodeEdgeBatch(ctx, allEdges); err != nil {
+		result.Errors = append(result.Errors, fmt.Errorf("batch create edges: %w", err))
+	} else {
+		result.EdgesCreated += len(allEdges)
 	}
 
-	// 8. Components — detect and store
-	var allNodes []CodeNode
+	idx.logger.Info("phase 7: store nodes + edges done",
+		"nodes", result.NodesCreated, "edges", result.EdgesCreated, "elapsed", time.Since(start))
+
+	// 8. Components — detect and store (batch)
+	var allDetectedNodes []CodeNode
 	for _, ef := range extracted {
-		allNodes = append(allNodes, ef.result.Symbols...)
+		allDetectedNodes = append(allDetectedNodes, ef.result.Symbols...)
 	}
-	components := DetectComponents(allNodes, req.Path)
-	for _, comp := range components {
-		comp.WorkspaceID = req.WorkspaceID
-		comp.IndexedAt = now
-		compUID, err := idx.client.UpsertCodeNode(ctx, comp)
-		if err != nil {
-			result.Errors = append(result.Errors, fmt.Errorf("upsert component %s: %w", comp.Name, err))
-			continue
-		}
-		result.NodesCreated++
+	components := DetectComponents(allDetectedNodes, req.Path)
 
-		// Create PART_OF edges: symbol → component (using cached UIDs)
-		// Normalize component and symbol directories to the same path base.
-		compDir := filepath.ToSlash(comp.FilePath)
-		if filepath.IsAbs(compDir) {
-			compDir = filepath.ToSlash(filepath.Clean(comp.FilePath))
+	if len(components) > 0 {
+		compNodes := make([]CodeNode, len(components))
+		for i := range components {
+			components[i].WorkspaceID = req.WorkspaceID
+			components[i].IndexedAt = now
+			compNodes[i] = components[i]
 		}
-		for _, ef := range extracted {
-			relDir := filepath.ToSlash(filepath.Dir(ef.relPath))
-			if relDir == "." {
-				relDir = filepath.ToSlash(filepath.Clean(req.Path))
-			}
-			// Normalize: if compDir is absolute, make relDir absolute too
-			symDir := relDir
-			if filepath.IsAbs(compDir) && !filepath.IsAbs(symDir) {
-				symDir = filepath.ToSlash(filepath.Join(req.Path, symDir))
-			}
-			if compDir != symDir {
-				continue
-			}
-			for _, sym := range ef.result.Symbols {
-				symUID, ok := uidByQName[sym.QualifiedName]
-				if !ok {
-					continue
+
+		compUIDs, err := idx.client.UpsertCodeNodeBatch(ctx, compNodes)
+		if err != nil {
+			result.Errors = append(result.Errors, fmt.Errorf("batch upsert components: %w", err))
+		} else {
+			result.NodesCreated += len(compUIDs)
+
+			// Build PART_OF edges: symbol → component
+			var partOfEdges []CodeEdge
+			for ci, comp := range components {
+				compDir := filepath.ToSlash(comp.FilePath)
+				if filepath.IsAbs(compDir) {
+					compDir = filepath.ToSlash(filepath.Clean(comp.FilePath))
 				}
-				edge := CodeEdge{
-					SourceUID: symUID,
-					TargetUID: compUID,
-					Type:      "PART_OF",
+				for _, ef := range extracted {
+					relDir := filepath.ToSlash(filepath.Dir(ef.relPath))
+					if relDir == "." {
+						relDir = filepath.ToSlash(filepath.Clean(req.Path))
+					}
+					symDir := relDir
+					if filepath.IsAbs(compDir) && !filepath.IsAbs(symDir) {
+						symDir = filepath.ToSlash(filepath.Join(req.Path, symDir))
+					}
+					if compDir != symDir {
+						continue
+					}
+					for _, sym := range ef.result.Symbols {
+						symUID, ok := uidByQName[sym.QualifiedName]
+						if !ok {
+							continue
+						}
+						partOfEdges = append(partOfEdges, CodeEdge{
+							SourceUID: symUID,
+							TargetUID: compUIDs[ci],
+							Type:      "PART_OF",
+						})
+					}
 				}
-				if err := idx.client.CreateCodeEdge(ctx, edge); err != nil {
-					result.Errors = append(result.Errors, fmt.Errorf("create PART_OF edge: %w", err))
-				} else {
-					result.EdgesCreated++
-				}
+			}
+
+			if err := idx.client.CreateCodeEdgeBatch(ctx, partOfEdges); err != nil {
+				result.Errors = append(result.Errors, fmt.Errorf("batch create PART_OF edges: %w", err))
+			} else {
+				result.EdgesCreated += len(partOfEdges)
 			}
 		}
 	}
+
+	idx.logger.Info("phase 8: component detection + storage done",
+		"components", len(components), "elapsed", time.Since(start))
 
 	// 9. LLM enrichment — generate human-readable names, roles, descriptions
 	if idx.provider != nil && len(components) > 0 {
+		idx.logger.Info("phase 9: LLM enrichment starting", "components", len(components))
 		symbolSummaries := buildComponentSummaries(extracted, req.Path)
 		enrichments, err := EnrichComponents(ctx, idx.provider, components, symbolSummaries)
 		if err != nil {
@@ -456,8 +527,14 @@ func (idx *Indexer) Index(ctx context.Context, req IndexRequest) (*IndexResult, 
 					}
 				}
 			}
+			idx.logger.Info("phase 9: LLM enrichment done", "enriched", len(enrichments), "elapsed", time.Since(start))
 		}
 	}
+
+	idx.logger.Info("indexing complete",
+		"files", result.FilesProcessed, "nodes", result.NodesCreated,
+		"edges", result.EdgesCreated, "errors", len(result.Errors),
+		"total_elapsed", time.Since(start))
 
 	result.Duration = time.Since(start)
 	return result, nil
@@ -511,8 +588,126 @@ func (idx *Indexer) discoverRoots(projectPath string) map[Language]string {
 	return roots
 }
 
-// walkDirectory walks the project directory and collects source files.
+// walkDirectory discovers source files. It uses git ls-files when inside a
+// git repository (respecting .gitignore automatically) and falls back to
+// a filesystem walk with defaultIgnoreDirs for non-git directories.
 func (idx *Indexer) walkDirectory(req IndexRequest) ([]fileEntry, error) {
+	if repoRoot, ok := gitRepoRoot(req.Path); ok {
+		idx.logger.Info("using git ls-files for file discovery", "repo_root", repoRoot)
+		files, err := idx.walkDirectoryGit(req, repoRoot)
+		if err != nil {
+			idx.logger.Warn("git ls-files failed, falling back to directory walk", "error", err)
+		} else {
+			return files, nil
+		}
+	}
+	return idx.walkDirectoryFallback(req)
+}
+
+// gitRepoRoot returns the git repository root for dir, or ("", false) if
+// the directory is not inside a git repository.
+func gitRepoRoot(dir string) (string, bool) {
+	cmd := exec.Command("git", "-C", dir, "rev-parse", "--show-toplevel")
+	out, err := cmd.Output()
+	if err != nil {
+		return "", false
+	}
+	return strings.TrimSpace(string(out)), true
+}
+
+// gitListFiles returns all tracked and untracked-but-not-ignored files
+// under scopeDir within the git repo rooted at repoRoot.
+// All returned paths are absolute.
+func gitListFiles(repoRoot, scopeDir string) ([]string, error) {
+	cmd := exec.Command("git", "-C", repoRoot,
+		"ls-files", "--cached", "--others", "--exclude-standard", "-z")
+	out, err := cmd.Output()
+	if err != nil {
+		return nil, fmt.Errorf("git ls-files: %w", err)
+	}
+
+	raw := strings.TrimRight(string(out), "\x00")
+	if raw == "" {
+		return nil, nil
+	}
+	entries := strings.Split(raw, "\x00")
+
+	scopeDir = filepath.Clean(scopeDir) + string(filepath.Separator)
+
+	var paths []string
+	for _, rel := range entries {
+		abs := filepath.Join(repoRoot, rel)
+		if !strings.HasPrefix(abs, scopeDir) && abs != strings.TrimSuffix(scopeDir, string(filepath.Separator)) {
+			continue
+		}
+		paths = append(paths, abs)
+	}
+	return paths, nil
+}
+
+// walkDirectoryGit uses git ls-files to discover source files, applying the
+// same language filtering and test file exclusion as walkDirectoryFallback.
+func (idx *Indexer) walkDirectoryGit(req IndexRequest, repoRoot string) ([]fileEntry, error) {
+	paths, err := gitListFiles(repoRoot, req.Path)
+	if err != nil {
+		return nil, err
+	}
+
+	langFilter := make(map[string]bool)
+	for _, l := range req.Languages {
+		langFilter[l] = true
+	}
+
+	ignoreSet := make(map[string]bool)
+	for _, ig := range req.Ignore {
+		ignoreSet[ig] = true
+	}
+
+	var files []fileEntry
+	for _, absPath := range paths {
+		base := filepath.Base(absPath)
+
+		if isTestFile(base) {
+			continue
+		}
+
+		if len(ignoreSet) > 0 && pathContainsIgnored(absPath, req.Path, ignoreSet) {
+			continue
+		}
+
+		ext := filepath.Ext(base)
+		plugin, ok := LookupByExtension(ext)
+		if !ok {
+			continue
+		}
+
+		if len(langFilter) > 0 && !langFilter[string(plugin.Name)] {
+			continue
+		}
+
+		files = append(files, fileEntry{Path: absPath, Plugin: plugin})
+	}
+	return files, nil
+}
+
+// pathContainsIgnored checks if any directory component in the path
+// (relative to root) matches an entry in the ignore set.
+func pathContainsIgnored(absPath, root string, ignoreSet map[string]bool) bool {
+	rel, err := filepath.Rel(root, absPath)
+	if err != nil {
+		return false
+	}
+	for _, part := range strings.Split(filepath.ToSlash(rel), "/") {
+		if ignoreSet[part] {
+			return true
+		}
+	}
+	return false
+}
+
+// walkDirectoryFallback walks the project directory using filepath.WalkDir
+// with hardcoded ignore directories. Used when git is not available.
+func (idx *Indexer) walkDirectoryFallback(req IndexRequest) ([]fileEntry, error) {
 	ignoreSet := make(map[string]bool)
 	for k, v := range defaultIgnoreDirs {
 		ignoreSet[k] = v
@@ -648,6 +843,58 @@ func describeForEmbedding(sym *CodeNode) string {
 		parts = append(parts, "in", sym.FilePath)
 	}
 	return strings.Join(parts, " ")
+}
+
+// embedParallel splits texts across multiple goroutines for concurrent embedding.
+func embedParallel(ctx context.Context, embedder Embedder, texts []string, workers int) ([][]float32, error) {
+	if workers <= 1 || len(texts) < workers*2 {
+		return embedder.Embed(ctx, texts)
+	}
+
+	chunkSize := (len(texts) + workers - 1) / workers
+
+	type embedResult struct {
+		idx        int
+		embeddings [][]float32
+		err        error
+	}
+
+	ch := make(chan embedResult, workers)
+	chunks := 0
+
+	for i := 0; i < len(texts); i += chunkSize {
+		end := i + chunkSize
+		if end > len(texts) {
+			end = len(texts)
+		}
+		chunkIdx := chunks
+		chunk := texts[i:end]
+		chunks++
+		go func() {
+			embs, err := embedder.Embed(ctx, chunk)
+			ch <- embedResult{idx: chunkIdx, embeddings: embs, err: err}
+		}()
+	}
+
+	ordered := make([][]float32, len(texts))
+	var firstErr error
+
+	for i := 0; i < chunks; i++ {
+		r := <-ch
+		if r.err != nil {
+			if firstErr == nil {
+				firstErr = r.err
+			}
+			continue
+		}
+		offset := r.idx * chunkSize
+		copy(ordered[offset:], r.embeddings)
+	}
+
+	if firstErr != nil {
+		return nil, firstErr
+	}
+	return ordered, nil
 }
 
 // resolveCallEdges resolves call sites to CALLS edges using name-based lookup.

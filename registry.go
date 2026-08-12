@@ -45,35 +45,35 @@ func RegisteredExtensions() []string {
 }
 
 var GoPlugin = &LanguagePlugin{
-	Name:       LangGo,
-	Extensions: []string{".go"},
-	NewParser:  func() (*Parser, error) { return NewParser(LangGo) },
+	Name:         LangGo,
+	Extensions:   []string{".go"},
+	NewParser:    func() (*Parser, error) { return NewParser(LangGo) },
 	NewExtractor: func() (*Extractor, error) { return NewExtractor(LangGo) },
-	Qualifier:  &GoQualifier{},
+	Qualifier:    &GoQualifier{},
 }
 
 var RustPlugin = &LanguagePlugin{
-	Name:       LangRust,
-	Extensions: []string{".rs"},
-	NewParser:  func() (*Parser, error) { return NewParser(LangRust) },
+	Name:         LangRust,
+	Extensions:   []string{".rs"},
+	NewParser:    func() (*Parser, error) { return NewParser(LangRust) },
 	NewExtractor: func() (*Extractor, error) { return NewExtractor(LangRust) },
-	Qualifier:  &RustQualifier{},
+	Qualifier:    &RustQualifier{},
 }
 
 var JavaScriptPlugin = &LanguagePlugin{
-	Name:       LangJavaScript,
-	Extensions: []string{".js", ".jsx", ".mjs"},
-	NewParser:  func() (*Parser, error) { return NewParser(LangJavaScript) },
+	Name:         LangJavaScript,
+	Extensions:   []string{".js", ".jsx", ".mjs"},
+	NewParser:    func() (*Parser, error) { return NewParser(LangJavaScript) },
 	NewExtractor: func() (*Extractor, error) { return NewExtractor(LangJavaScript) },
-	Qualifier:  &JSQualifier{},
+	Qualifier:    &JSQualifier{},
 }
 
 var PythonPlugin = &LanguagePlugin{
-	Name:       LangPython,
-	Extensions: []string{".py", ".pyw"},
-	NewParser:  func() (*Parser, error) { return NewParser(LangPython) },
+	Name:         LangPython,
+	Extensions:   []string{".py", ".pyw"},
+	NewParser:    func() (*Parser, error) { return NewParser(LangPython) },
 	NewExtractor: func() (*Extractor, error) { return NewExtractor(LangPython) },
-	Qualifier:  &PythonQualifier{},
+	Qualifier:    &PythonQualifier{},
 }
 
 func init() {

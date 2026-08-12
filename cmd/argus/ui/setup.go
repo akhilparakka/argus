@@ -22,12 +22,12 @@ const banner = `
 `
 
 var (
-	colorAccent   = lipgloss.Color("#A78BFA")
-	colorMuted    = lipgloss.Color("#6B7280")
-	colorText     = lipgloss.Color("#E5E7EB")
-	colorCursor   = lipgloss.Color("#22D3EE")
-	colorError    = lipgloss.Color("#F87171")
-	colorOk       = lipgloss.Color("#34D399")
+	colorAccent = lipgloss.Color("#A78BFA")
+	colorMuted  = lipgloss.Color("#6B7280")
+	colorText   = lipgloss.Color("#E5E7EB")
+	colorCursor = lipgloss.Color("#22D3EE")
+	colorError  = lipgloss.Color("#F87171")
+	colorOk     = lipgloss.Color("#34D399")
 
 	bannerStyle = lipgloss.NewStyle().
 			Foreground(lipgloss.Color("#A78BFA")).
@@ -53,8 +53,8 @@ var (
 			MarginTop(1)
 
 	okStyle = lipgloss.NewStyle().
-			Foreground(colorOk).
-			MarginTop(1)
+		Foreground(colorOk).
+		MarginTop(1)
 
 	spinnerStyle = lipgloss.NewStyle().
 			Foreground(colorCursor)
@@ -135,17 +135,17 @@ var setupFields = []field{
 // ── Bubble Tea Model ───────────────────────────────────────────────────
 
 type setupModel struct {
-	result     *SetupResult
-	fields     []field
-	idx        int // current field index
-	input      textinput.Model
-	spinner    spinner.Model
-	width      int
-	height     int
-	lastError  string
-	statusMsg  string // ok / error
-	quitting   bool
-	done       bool
+	result    *SetupResult
+	fields    []field
+	idx       int // current field index
+	input     textinput.Model
+	spinner   spinner.Model
+	width     int
+	height    int
+	lastError string
+	statusMsg string // ok / error
+	quitting  bool
+	done      bool
 }
 
 func initialSetupModel() setupModel {

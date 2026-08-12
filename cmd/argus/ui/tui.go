@@ -41,6 +41,7 @@ type TUIModel struct {
 	chat           ChatModel
 	components     ComponentsModel
 	showComponents bool
+	focusChat      bool // true = chat focused, false = components focused (when visible)
 	width, height  int
 	indexResult    *argus.IndexResult
 	indexErr       error
@@ -66,13 +67,19 @@ func NewTUIModel(cfg TUIConfig, client *argus.FalkorClient, embedder argus.Embed
 
 	builder := argus.NewCodeContextBuilder(client, embedder, cfg.RerankURL, cfg.RerankToken)
 
+	var llmProvider argus.LLMProvider
+	if cfg.LLMBaseURL != "" {
+		llmProvider = argus.NewOllamaProvider(cfg.LLMBaseURL, cfg.LLMModel, cfg.LLMAPIKey)
+	}
+	chatEngine := NewChatEngine(builder, llmProvider)
+
 	return TUIModel{
 		state:      stateIndexing,
 		config:     cfg,
 		client:     client,
 		embedder:   embedder,
 		spinner:    sp,
-		chat:       NewChatModel(builder, cfg.WorkspaceID),
+		chat:       NewChatModel(chatEngine, cfg.WorkspaceID),
 		components: NewComponentsModel(),
 	}
 }
@@ -87,8 +94,6 @@ func (m TUIModel) startIndexing() tea.Cmd {
 	embedder := m.embedder
 	cfg := m.config
 	return func() tea.Msg {
-		indexCtx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
-		defer cancel()
 		var opts []argus.IndexerOption
 		if cfg.LLMBaseURL != "" {
 			opts = append(opts, argus.WithProvider(
@@ -99,7 +104,7 @@ func (m TUIModel) startIndexing() tea.Cmd {
 		if err != nil {
 			return indexDoneMsg{result: nil, err: err}
 		}
-		result, err := indexer.Index(indexCtx, argus.IndexRequest{
+		result, err := indexer.Index(context.Background(), argus.IndexRequest{
 			Path:        cfg.CodebasePath,
 			WorkspaceID: cfg.WorkspaceID,
 		})
@@ -165,7 +170,9 @@ func (m TUIModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, tea.Batch(m.chat.Init(), m.loadComponents())
 
 	case componentsDoneMsg:
-		if msg.err == nil {
+		if msg.err != nil {
+			m.statusMsg += fmt.Sprintf(" | Components: %v", msg.err)
+		} else {
 			m.components.SetComponents(msg.components)
 		}
 		return m, nil
@@ -257,9 +264,9 @@ func (m TUIModel) mainView() string {
 		Foreground(lipgloss.Color("8")).
 		Width(m.width)
 
-	helpText := "Tab: components | Ctrl+C: quit"
+	helpText := "↑↓ scroll | ctrl+e: expand sources | Tab: components | Ctrl+C: quit"
 	if m.showComponents {
-		helpText = "Tab: hide components | j/k: scroll components | Ctrl+C: quit"
+		helpText = "↑↓ scroll | ctrl+e: expand | Tab: hide components | j/k: scroll comps | Ctrl+C: quit"
 	}
 
 	status := statusStyle.Render(

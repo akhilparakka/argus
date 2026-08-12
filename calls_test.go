@@ -337,7 +337,7 @@ func TestResolveCallEdges(t *testing.T) {
 				{CalleeName: "HandleLogin", Line: 3, IsMethodCall: false},
 				{CalleeName: "SaveUser", Object: "db", Line: 4, IsMethodCall: true},
 				{CalleeName: "Println", Object: "fmt", Line: 5, IsMethodCall: true}, // unresolvable
-				{CalleeName: "HandleLogin", Line: 6, IsMethodCall: false},            // duplicate
+				{CalleeName: "HandleLogin", Line: 6, IsMethodCall: false},           // duplicate
 			},
 		},
 		"api.go": {

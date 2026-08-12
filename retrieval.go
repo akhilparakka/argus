@@ -20,7 +20,7 @@ const (
 	defaultCallGraphTopHits         = 3
 	defaultFinalResultCap           = 30
 	defaultRerankTimeout            = 30 * time.Second
-	defaultContextSeparatorWidth      = 70
+	defaultContextSeparatorWidth    = 70
 	defaultDocCommentTruncateLength = 300
 )
 
@@ -52,9 +52,9 @@ func toBM25Query(text string) string {
 // CodeContextBuilder retrieves relevant code symbols for a natural language query.
 // Pipeline: embed query -> semantic + BM25 (concurrent) -> callgraph BFS -> RRF fusion -> cross-encoder rerank -> format.
 type CodeContextBuilder struct {
-	client     *FalkorClient
-	embedder   Embedder
-	rerankURL  string
+	client      *FalkorClient
+	embedder    Embedder
+	rerankURL   string
 	rerankToken string
 }
 
@@ -190,8 +190,8 @@ func fusionCodeNodes(semantic, bm25, callgraph []CodeNode, k int) []CodeNode {
 		k = DefaultRRFK
 	}
 
-	scores := make(map[string]float64)       // qualified_name -> rrf score
-	nodes := make(map[string]CodeNode)        // qualified_name -> node
+	scores := make(map[string]float64) // qualified_name -> rrf score
+	nodes := make(map[string]CodeNode) // qualified_name -> node
 
 	for i, n := range semantic {
 		scores[n.QualifiedName] += rrfScore(i+1, k)

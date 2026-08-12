@@ -1,13 +1,23 @@
 package argus
 
 import (
+	"context"
+	"io"
+	"log/slog"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+// nopLogger returns a silent logger for tests.
+func nopLogger() *slog.Logger {
+	return slog.New(slog.NewTextHandler(io.Discard, nil))
+}
 
 // ── Registry Tests ───────────────────────────────────────────────────
 
@@ -40,11 +50,11 @@ func TestRegistry_LookupByExtension(t *testing.T) {
 
 func TestRegistry_RegisterCustomLanguage(t *testing.T) {
 	mockPlugin := &LanguagePlugin{
-		Name:       "mock",
-		Extensions: []string{".mock", ".mk"},
-		NewParser:  func() (*Parser, error) { return NewParser(LangGo) },
+		Name:         "mock",
+		Extensions:   []string{".mock", ".mk"},
+		NewParser:    func() (*Parser, error) { return NewParser(LangGo) },
 		NewExtractor: func() (*Extractor, error) { return NewExtractor(LangGo) },
-		Qualifier:  &GoQualifier{},
+		Qualifier:    &GoQualifier{},
 	}
 
 	RegisterLanguage(mockPlugin)
@@ -92,23 +102,23 @@ func TestIndexer_WalkAndFilter(t *testing.T) {
 
 	// Create test files
 	files := map[string]string{
-		"src/main.go":          "package main\nfunc main() {}\n",
-		"src/api/handler.go":   "package api\nfunc Handle() {}\n",
+		"src/main.go":             "package main\nfunc main() {}\n",
+		"src/api/handler.go":      "package api\nfunc Handle() {}\n",
 		"src/api/handler_test.go": "package api\nfunc TestHandle() {}\n",
-		"src/lib.rs":           "pub fn hello() {}\n",
-		"src/index.js":         "function hello() {}\n",
-		"src/app.test.js":      "test('hello', () => {});\n",
-		"src/readme.txt":       "Hello world\n",
-		".git/config":          "[core]\n",
-		"vendor/dep.go":        "package dep\n",
-		"node_modules/pkg.js":  "module.exports = {}\n",
+		"src/lib.rs":              "pub fn hello() {}\n",
+		"src/index.js":            "function hello() {}\n",
+		"src/app.test.js":         "test('hello', () => {});\n",
+		"src/readme.txt":          "Hello world\n",
+		".git/config":             "[core]\n",
+		"vendor/dep.go":           "package dep\n",
+		"node_modules/pkg.js":     "module.exports = {}\n",
 	}
 	for path, content := range files {
 		full := filepath.Join(tmp, path)
 		require.NoError(t, os.WriteFile(full, []byte(content), 0644))
 	}
 
-	idx := &Indexer{workers: 4}
+	idx := &Indexer{workers: 4, logger: nopLogger()}
 	req := IndexRequest{
 		Path:        tmp,
 		WorkspaceID: "ws-walk-test",
@@ -143,15 +153,15 @@ func TestIndexer_WalkWithLanguageFilter(t *testing.T) {
 	tmp := t.TempDir()
 
 	files := map[string]string{
-		"main.go":    "package main\n",
-		"lib.rs":     "pub fn hello() {}\n",
-		"index.js":   "function hello() {}\n",
+		"main.go":  "package main\n",
+		"lib.rs":   "pub fn hello() {}\n",
+		"index.js": "function hello() {}\n",
 	}
 	for path, content := range files {
 		require.NoError(t, os.WriteFile(filepath.Join(tmp, path), []byte(content), 0644))
 	}
 
-	idx := &Indexer{workers: 4}
+	idx := &Indexer{workers: 4, logger: nopLogger()}
 	req := IndexRequest{
 		Path:        tmp,
 		WorkspaceID: "ws-lang-filter",
@@ -170,14 +180,14 @@ func TestIndexer_WalkWithCustomIgnore(t *testing.T) {
 
 	require.NoError(t, os.MkdirAll(filepath.Join(tmp, "generated"), 0755))
 	files := map[string]string{
-		"main.go":           "package main\n",
-		"generated/gen.go":  "package generated\n",
+		"main.go":          "package main\n",
+		"generated/gen.go": "package generated\n",
 	}
 	for path, content := range files {
 		require.NoError(t, os.WriteFile(filepath.Join(tmp, path), []byte(content), 0644))
 	}
 
-	idx := &Indexer{workers: 4}
+	idx := &Indexer{workers: 4, logger: nopLogger()}
 	req := IndexRequest{
 		Path:        tmp,
 		WorkspaceID: "ws-ignore-test",
@@ -401,7 +411,6 @@ func TestHashFile(t *testing.T) {
 	assert.NotEqual(t, hash1, hash3)
 }
 
-
 // ── Syntax Error Resilience ──────────────────────────────────────────
 
 func TestExtractor_SyntaxErrors(t *testing.T) {
@@ -473,4 +482,335 @@ pub struct Config {
 	require.NoError(t, err, "extraction should not fail on syntax errors")
 
 	assert.GreaterOrEqual(t, len(er.Symbols), 1, "should extract at least partial symbols")
+}
+
+// ── Git File Discovery Tests ─────────────────────────────────────────
+
+func TestPathContainsIgnored(t *testing.T) {
+	tests := []struct {
+		absPath  string
+		root     string
+		ignored  map[string]bool
+		expected bool
+	}{
+		{"/project/src/main.go", "/project", map[string]bool{"vendor": true}, false},
+		{"/project/vendor/dep.go", "/project", map[string]bool{"vendor": true}, true},
+		{"/project/src/.venv/lib.py", "/project", map[string]bool{".venv": true}, true},
+		{"/project/deep/nested/vendor/lib.go", "/project", map[string]bool{"vendor": true}, true},
+		{"/project/src/main.go", "/project", map[string]bool{}, false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.absPath, func(t *testing.T) {
+			got := pathContainsIgnored(tt.absPath, tt.root, tt.ignored)
+			assert.Equal(t, tt.expected, got)
+		})
+	}
+}
+
+func TestGitRepoRoot(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not found in PATH")
+	}
+
+	// Create a temp git repo
+	tmp := t.TempDir()
+	cmd := exec.Command("git", "init", tmp)
+	require.NoError(t, cmd.Run())
+
+	root, ok := gitRepoRoot(tmp)
+	assert.True(t, ok, "should detect git repo")
+	assert.Equal(t, tmp, root)
+
+	// Subdirectory should also resolve to repo root
+	sub := filepath.Join(tmp, "src")
+	require.NoError(t, os.MkdirAll(sub, 0755))
+	root2, ok2 := gitRepoRoot(sub)
+	assert.True(t, ok2)
+	assert.Equal(t, tmp, root2)
+
+	// Non-git directory
+	nonGit := t.TempDir()
+	_, ok3 := gitRepoRoot(nonGit)
+	assert.False(t, ok3, "should not detect git repo in non-git dir")
+}
+
+func TestGitListFiles(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not found in PATH")
+	}
+
+	tmp := t.TempDir()
+
+	// Init git repo
+	run := func(args ...string) {
+		cmd := exec.Command(args[0], args[1:]...)
+		cmd.Dir = tmp
+		out, err := cmd.CombinedOutput()
+		require.NoError(t, err, "cmd %v failed: %s", args, out)
+	}
+
+	run("git", "init")
+	run("git", "config", "user.email", "test@test.com")
+	run("git", "config", "user.name", "test")
+
+	// Create files
+	require.NoError(t, os.MkdirAll(filepath.Join(tmp, "src"), 0755))
+	require.NoError(t, os.MkdirAll(filepath.Join(tmp, "vendor"), 0755))
+	require.NoError(t, os.WriteFile(filepath.Join(tmp, "src", "main.go"), []byte("package main\n"), 0644))
+	require.NoError(t, os.WriteFile(filepath.Join(tmp, "src", "lib.go"), []byte("package main\n"), 0644))
+	require.NoError(t, os.WriteFile(filepath.Join(tmp, "vendor", "dep.go"), []byte("package dep\n"), 0644))
+
+	// Create .gitignore to exclude vendor
+	require.NoError(t, os.WriteFile(filepath.Join(tmp, ".gitignore"), []byte("vendor/\n"), 0644))
+
+	// Add and commit
+	run("git", "add", ".")
+	run("git", "commit", "-m", "init")
+
+	// List files
+	paths, err := gitListFiles(tmp, tmp)
+	require.NoError(t, err)
+
+	// Convert to relative for easier assertion
+	var relPaths []string
+	for _, p := range paths {
+		rel, _ := filepath.Rel(tmp, p)
+		relPaths = append(relPaths, filepath.ToSlash(rel))
+	}
+
+	assert.Contains(t, relPaths, "src/main.go")
+	assert.Contains(t, relPaths, "src/lib.go")
+	assert.Contains(t, relPaths, ".gitignore")
+	assert.NotContains(t, relPaths, "vendor/dep.go", "vendor should be excluded by .gitignore")
+}
+
+func TestGitListFiles_ScopeSubdir(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not found in PATH")
+	}
+
+	tmp := t.TempDir()
+
+	run := func(args ...string) {
+		cmd := exec.Command(args[0], args[1:]...)
+		cmd.Dir = tmp
+		out, err := cmd.CombinedOutput()
+		require.NoError(t, err, "cmd %v failed: %s", args, out)
+	}
+
+	run("git", "init")
+	run("git", "config", "user.email", "test@test.com")
+	run("git", "config", "user.name", "test")
+
+	require.NoError(t, os.MkdirAll(filepath.Join(tmp, "src"), 0755))
+	require.NoError(t, os.MkdirAll(filepath.Join(tmp, "docs"), 0755))
+	require.NoError(t, os.WriteFile(filepath.Join(tmp, "src", "main.go"), []byte("package main\n"), 0644))
+	require.NoError(t, os.WriteFile(filepath.Join(tmp, "docs", "readme.md"), []byte("# docs\n"), 0644))
+
+	run("git", "add", ".")
+	run("git", "commit", "-m", "init")
+
+	// Only list files under src/
+	scopeDir := filepath.Join(tmp, "src")
+	paths, err := gitListFiles(tmp, scopeDir)
+	require.NoError(t, err)
+
+	assert.Len(t, paths, 1)
+	assert.Contains(t, paths[0], "main.go")
+}
+
+func TestWalkDirectoryGit(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not found in PATH")
+	}
+
+	tmp := t.TempDir()
+
+	run := func(args ...string) {
+		cmd := exec.Command(args[0], args[1:]...)
+		cmd.Dir = tmp
+		out, err := cmd.CombinedOutput()
+		require.NoError(t, err, "cmd %v failed: %s", args, out)
+	}
+
+	run("git", "init")
+	run("git", "config", "user.email", "test@test.com")
+	run("git", "config", "user.name", "test")
+
+	// Create a .gitignore that excludes .venv
+	require.NoError(t, os.WriteFile(filepath.Join(tmp, ".gitignore"), []byte(".venv/\n"), 0644))
+
+	// Create source files
+	require.NoError(t, os.MkdirAll(filepath.Join(tmp, "src"), 0755))
+	require.NoError(t, os.MkdirAll(filepath.Join(tmp, ".venv", "lib"), 0755))
+	require.NoError(t, os.WriteFile(filepath.Join(tmp, "src", "main.go"), []byte("package main\n"), 0644))
+	require.NoError(t, os.WriteFile(filepath.Join(tmp, "src", "main_test.go"), []byte("package main\n"), 0644))
+	require.NoError(t, os.WriteFile(filepath.Join(tmp, ".venv", "lib", "dep.py"), []byte("pass\n"), 0644))
+	require.NoError(t, os.WriteFile(filepath.Join(tmp, "readme.txt"), []byte("hello\n"), 0644))
+
+	run("git", "add", ".")
+	run("git", "commit", "-m", "init")
+
+	idx := &Indexer{workers: 4, logger: nopLogger()}
+	req := IndexRequest{
+		Path:        tmp,
+		WorkspaceID: "ws-git-test",
+	}
+
+	entries, err := idx.walkDirectory(req)
+	require.NoError(t, err)
+
+	var relPaths []string
+	for _, e := range entries {
+		rel, _ := filepath.Rel(tmp, e.Path)
+		relPaths = append(relPaths, filepath.ToSlash(rel))
+	}
+
+	assert.Contains(t, relPaths, "src/main.go")
+	assert.NotContains(t, relPaths, "src/main_test.go", "test files should be skipped")
+	assert.NotContains(t, relPaths, ".venv/lib/dep.py", ".venv should be excluded by .gitignore")
+	assert.NotContains(t, relPaths, "readme.txt", "non-source files should be skipped")
+}
+
+// ── Parallel Embedding Tests ─────────────────────────────────────────
+
+type mockEmbedder struct {
+	dim       int
+	callCount int
+	mu        sync.Mutex
+}
+
+func (m *mockEmbedder) Embed(_ context.Context, texts []string) ([][]float32, error) {
+	m.mu.Lock()
+	m.callCount++
+	m.mu.Unlock()
+
+	result := make([][]float32, len(texts))
+	for i := range texts {
+		vec := make([]float32, m.dim)
+		for j := range vec {
+			vec[j] = float32(i+1) * 0.001
+		}
+		result[i] = vec
+	}
+	return result, nil
+}
+
+func (m *mockEmbedder) Dimension() int { return m.dim }
+
+func TestEmbedParallel_SingleWorker(t *testing.T) {
+	emb := &mockEmbedder{dim: 4}
+	texts := []string{"hello", "world"}
+
+	result, err := embedParallel(context.Background(), emb, texts, 1)
+	require.NoError(t, err)
+	assert.Len(t, result, 2)
+	assert.Len(t, result[0], 4)
+	assert.Equal(t, 1, emb.callCount, "single worker should call Embed once")
+}
+
+func TestEmbedParallel_MultipleWorkers(t *testing.T) {
+	emb := &mockEmbedder{dim: 4}
+	texts := make([]string, 100)
+	for i := range texts {
+		texts[i] = "text"
+	}
+
+	result, err := embedParallel(context.Background(), emb, texts, 4)
+	require.NoError(t, err)
+	assert.Len(t, result, 100)
+
+	// All embeddings should be non-nil
+	for i, r := range result {
+		assert.Len(t, r, 4, "embedding %d should have correct dimension", i)
+	}
+
+	emb.mu.Lock()
+	assert.Equal(t, 4, emb.callCount, "should use 4 workers")
+	emb.mu.Unlock()
+}
+
+func TestEmbedParallel_FewTexts(t *testing.T) {
+	emb := &mockEmbedder{dim: 4}
+	texts := []string{"a", "b", "c"}
+
+	// With 4 workers but only 3 texts (< 4*2), should fall back to single call
+	result, err := embedParallel(context.Background(), emb, texts, 4)
+	require.NoError(t, err)
+	assert.Len(t, result, 3)
+	assert.Equal(t, 1, emb.callCount, "too few texts should use single call")
+}
+
+// ── Float32 Conversion Test ──────────────────────────────────────────
+
+func TestFloat32SliceToAny(t *testing.T) {
+	// Empty slice
+	result := float32SliceToAny(nil)
+	assert.Empty(t, result)
+	assert.NotNil(t, result)
+
+	result2 := float32SliceToAny([]float32{})
+	assert.Empty(t, result2)
+	assert.NotNil(t, result2)
+
+	// Normal conversion
+	result3 := float32SliceToAny([]float32{1.0, 2.5, 3.7})
+	assert.Len(t, result3, 3)
+	assert.InDelta(t, 1.0, result3[0], 0.001)
+	assert.InDelta(t, 2.5, result3[1], 0.001)
+	assert.InDelta(t, 3.7, result3[2], 0.001)
+
+	// Verify type is float64
+	_, ok := result3[0].(float64)
+	assert.True(t, ok, "elements should be float64")
+}
+
+// ── Describe For Embedding Test ──────────────────────────────────────
+
+func TestDescribeForEmbedding(t *testing.T) {
+	tests := []struct {
+		name     string
+		sym      CodeNode
+		contains []string
+	}{
+		{
+			name: "function with doc",
+			sym: CodeNode{
+				Kind:       "function",
+				Name:       "HandleLogin",
+				Signature:  "(ctx context.Context, req *LoginRequest) error",
+				DocComment: "HandleLogin authenticates a user",
+				FilePath:   "api/handler.go",
+			},
+			contains: []string{"HandleLogin authenticates a user", "function", "HandleLogin", "api/handler.go"},
+		},
+		{
+			name: "method with receiver",
+			sym: CodeNode{
+				Kind:     "method",
+				Name:     "Get",
+				Receiver: "*Cache",
+				FilePath: "cache/redis.go",
+			},
+			contains: []string{"method", "Get", "on", "*Cache"},
+		},
+		{
+			name: "bare struct",
+			sym: CodeNode{
+				Kind: "struct",
+				Name: "Config",
+			},
+			contains: []string{"struct", "Config"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			desc := describeForEmbedding(&tt.sym)
+			for _, want := range tt.contains {
+				assert.Contains(t, desc, want)
+			}
+		})
+	}
 }
