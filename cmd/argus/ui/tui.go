@@ -3,6 +3,7 @@ package ui
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/charmbracelet/bubbles/spinner"
@@ -74,12 +75,13 @@ func NewTUIModel(cfg TUIConfig, client *argus.FalkorClient, embedder argus.Embed
 	chatEngine := NewChatEngine(builder, llmProvider)
 
 	return TUIModel{
-		state:      stateIndexing,
-		config:     cfg,
-		client:     client,
-		embedder:   embedder,
-		spinner:    sp,
-		chat:       NewChatModel(chatEngine, cfg.WorkspaceID),
+		state:     stateIndexing,
+		config:    cfg,
+		client:    client,
+		embedder:  embedder,
+		focusChat: true,
+		spinner:   sp,
+		chat:      NewChatModel(chatEngine, cfg.WorkspaceID),
 		components: NewComponentsModel(),
 	}
 }
@@ -136,19 +138,17 @@ func (m TUIModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case tea.KeyMsg:
 		switch msg.String() {
-		case "ctrl+c", "q":
-			if m.state == stateMain {
-				// Only quit with q if not typing in input
-				if msg.String() == "ctrl+c" {
-					return m, tea.Quit
-				}
-				// Let 'q' through to chat input
-			} else {
-				return m, tea.Quit
-			}
+		case "ctrl+c":
+			return m, tea.Quit
 		case "tab":
 			if m.state == stateMain {
-				m.showComponents = !m.showComponents
+				if m.showComponents {
+					m.showComponents = false
+					m.focusChat = true
+				} else {
+					m.showComponents = true
+					m.focusChat = false
+				}
 				m.layout()
 				return m, nil
 			}
@@ -185,14 +185,23 @@ func (m TUIModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 	}
 
-	// Forward to sub-models in main state
+	// Forward to sub-models in main state (focus-based routing)
 	if m.state == stateMain {
 		var cmd tea.Cmd
-		m.chat, cmd = m.chat.Update(msg)
-		cmds = append(cmds, cmd)
 
-		if m.showComponents {
+		keyMsg, isKey := msg.(tea.KeyMsg)
+
+		if isKey && m.showComponents && !m.focusChat {
+			// Components panel is focused — all keys go to components
+			if keyMsg.Type == tea.KeyEsc {
+				m.focusChat = true
+				return m, nil
+			}
 			m.components, cmd = m.components.Update(msg)
+			cmds = append(cmds, cmd)
+		} else {
+			// Chat focused or non-key message → forward to chat
+			m.chat, cmd = m.chat.Update(msg)
 			cmds = append(cmds, cmd)
 		}
 	}
@@ -202,21 +211,40 @@ func (m TUIModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 func (m *TUIModel) layout() {
 	statusHeight := 2
-	contentHeight := m.height - statusHeight
-	if contentHeight < 1 {
-		contentHeight = 1
-	}
 
 	if m.showComponents {
+		// Each panel is wrapped in a RoundedBorder: +2 width, +2 height
+		borderW := 2
+		borderH := 2
+		contentHeight := m.height - statusHeight - borderH
+		if contentHeight < 1 {
+			contentHeight = 1
+		}
+
 		compWidth := m.width * 30 / 100
 		if compWidth < 25 {
 			compWidth = 25
 		}
-		chatWidth := m.width - compWidth - 1 // 1 for border
+		chatWidth := m.width - compWidth - 2*borderW // both panels have borders
+		if chatWidth < 10 {
+			chatWidth = 10
+		}
+
 		m.chat.SetSize(chatWidth, contentHeight)
 		m.components.SetSize(compWidth, contentHeight)
 	} else {
-		m.chat.SetSize(m.width, contentHeight)
+		// Components hidden: chat gets full width minus border space
+		borderW := 2
+		borderH := 2
+		contentHeight := m.height - statusHeight - borderH
+		if contentHeight < 1 {
+			contentHeight = 1
+		}
+		chatWidth := m.width - 2*borderW
+		if chatWidth < 10 {
+			chatWidth = 10
+		}
+		m.chat.SetSize(chatWidth, contentHeight)
 	}
 }
 
@@ -247,30 +275,38 @@ func (m TUIModel) indexingView() string {
 }
 
 func (m TUIModel) mainView() string {
-	borderStyle := lipgloss.NewStyle().
-		Border(lipgloss.RoundedBorder()).
-		BorderForeground(lipgloss.Color("8"))
-
 	var content string
+
+	// Single consistent border color for ALL panels — no "active/inactive" distinction
+	panelBorder := lipgloss.NewStyle().
+		Border(lipgloss.RoundedBorder()).
+		BorderForeground(cBorder)
+
 	if m.showComponents {
-		chatView := borderStyle.Render(m.chat.View())
-		compView := borderStyle.Render(m.components.View())
+		chatView := panelBorder.Render(m.chat.View())
+		compView := panelBorder.Render(m.components.View())
 		content = lipgloss.JoinHorizontal(lipgloss.Top, chatView, compView)
 	} else {
-		content = m.chat.View()
+		content = panelBorder.Render(m.chat.View())
 	}
 
 	statusStyle := lipgloss.NewStyle().
 		Foreground(lipgloss.Color("8")).
 		Width(m.width)
 
-	helpText := "↑↓ scroll | ctrl+e: expand sources | Tab: components | Ctrl+C: quit"
+	helpText := "Tab: comps | Ctrl+C: quit"
 	if m.showComponents {
-		helpText = "↑↓ scroll | ctrl+e: expand | Tab: hide components | j/k: scroll comps | Ctrl+C: quit"
+		helpText = "Esc: chat | Tab: hide | Ctrl+C: quit"
 	}
 
+	// Status left, help right
+	statusLeft := m.statusMsg
+	padding := m.width - lipgloss.Width(statusLeft) - lipgloss.Width(helpText) - 2
+	if padding < 1 {
+		padding = 1
+	}
 	status := statusStyle.Render(
-		fmt.Sprintf(" %s    %s", m.statusMsg, helpText),
+		statusLeft + strings.Repeat(" ", padding) + helpText,
 	)
 
 	return lipgloss.JoinVertical(lipgloss.Left, content, status)

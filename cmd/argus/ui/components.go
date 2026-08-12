@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/charmbracelet/bubbles/viewport"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 
@@ -14,9 +15,10 @@ import (
 type ComponentsModel struct {
 	components []argus.ComponentNode
 	cursor     int
+	viewport   viewport.Model
 	width      int
 	height     int
-	scrollTop  int // first visible row
+	ready      bool
 }
 
 // NewComponentsModel creates a new components pane.
@@ -28,16 +30,24 @@ func NewComponentsModel() ComponentsModel {
 func (m *ComponentsModel) SetComponents(c []argus.ComponentNode) {
 	m.components = c
 	m.cursor = 0
-	m.scrollTop = 0
+	m.rebuildContent()
 }
 
 // SetSize sets the pane dimensions.
 func (m *ComponentsModel) SetSize(w, h int) {
 	m.width = w
 	m.height = h
+	if !m.ready {
+		m.viewport = viewport.New(w, h)
+		m.ready = true
+	} else {
+		m.viewport.Width = w
+		m.viewport.Height = h
+	}
+	m.rebuildContent()
 }
 
-// Update handles key messages for scrolling.
+// Update handles key messages for cursor movement.
 func (m ComponentsModel) Update(msg tea.Msg) (ComponentsModel, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.KeyMsg:
@@ -45,40 +55,44 @@ func (m ComponentsModel) Update(msg tea.Msg) (ComponentsModel, tea.Cmd) {
 		case "up", "k":
 			if m.cursor > 0 {
 				m.cursor--
-				if m.cursor < m.scrollTop {
-					m.scrollTop = m.cursor
-				}
+				m.ensureCursorVisible()
+				m.rebuildContent()
 			}
 		case "down", "j":
 			if m.cursor < len(m.components)-1 {
 				m.cursor++
-				visible := m.visibleRows()
-				if m.cursor >= m.scrollTop+visible {
-					m.scrollTop = m.cursor - visible + 1
-				}
+				m.ensureCursorVisible()
+				m.rebuildContent()
 			}
 		}
 	}
 	return m, nil
 }
 
-func (m ComponentsModel) visibleRows() int {
-	// Each component takes 3 lines (name+role, deps, blank)
-	rows := m.height / 3
-	if rows < 1 {
-		rows = 1
+// ensureCursorVisible adjusts viewport offset so the cursor row is visible.
+func (m *ComponentsModel) ensureCursorVisible() {
+	// Each component is 3 lines; header is 2 lines (title + blank).
+	cursorTop := 2 + m.cursor*3
+	cursorBottom := cursorTop + 2 // the 3 lines for this component
+
+	if cursorTop < m.viewport.YOffset {
+		m.viewport.SetYOffset(cursorTop)
+	} else if cursorBottom > m.viewport.YOffset+m.height {
+		m.viewport.SetYOffset(cursorBottom - m.height)
 	}
-	return rows
 }
 
-// View renders the components pane.
-func (m ComponentsModel) View() string {
+// rebuildContent renders all components into the viewport.
+func (m *ComponentsModel) rebuildContent() {
+	if !m.ready {
+		return
+	}
+
 	if len(m.components) == 0 {
-		return lipgloss.NewStyle().
-			Width(m.width).
-			Height(m.height).
+		m.viewport.SetContent(lipgloss.NewStyle().
 			Padding(1, 2).
-			Render("No components detected.")
+			Render("No components detected."))
+		return
 	}
 
 	headerStyle := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("6"))
@@ -86,7 +100,9 @@ func (m ComponentsModel) View() string {
 	dimStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("8"))
 
 	var lines []string
-	lines = append(lines, headerStyle.Render(fmt.Sprintf(" Components (%d)", len(m.components))))
+
+	header := fmt.Sprintf(" Components (%d total)", len(m.components))
+	lines = append(lines, headerStyle.Render(header))
 	lines = append(lines, "")
 
 	for i, c := range m.components {
@@ -111,10 +127,13 @@ func (m ComponentsModel) View() string {
 		lines = append(lines, "")
 	}
 
-	content := strings.Join(lines, "\n")
+	m.viewport.SetContent(strings.Join(lines, "\n"))
+}
 
-	return lipgloss.NewStyle().
-		Width(m.width).
-		Height(m.height).
-		Render(content)
+// View renders the components pane.
+func (m ComponentsModel) View() string {
+	if !m.ready {
+		return ""
+	}
+	return m.viewport.View()
 }

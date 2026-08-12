@@ -31,10 +31,15 @@ var (
 // ── Styles ─────────────────────────────────────────────────────────────
 
 var (
+	// Card uses background contrast instead of border to avoid visual clutter
 	chatCardStyle = lipgloss.NewStyle().
-			BorderStyle(lipgloss.RoundedBorder()).
-			BorderForeground(cBorder).
+			Background(lipgloss.Color("#1C1C1F")).
 			Padding(1, 2).
+			MarginBottom(1)
+
+	// Separator between cards
+	cardSepStyle = lipgloss.NewStyle().
+			Foreground(cBorder).
 			MarginBottom(1)
 
 	queryBadgeStyle = lipgloss.NewStyle().
@@ -179,8 +184,12 @@ func (m *ChatModel) SetSize(w, h int) {
 		m.viewport.SetContent(m.welcomeText())
 		m.ready = true
 	} else {
+		oldWidth := m.viewport.Width
 		m.viewport.Width = w
 		m.viewport.Height = vpHeight
+		if w != oldWidth {
+			m.rebuildViewport()
+		}
 	}
 
 	m.input.Width = w - 6
