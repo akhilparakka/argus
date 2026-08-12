@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"io"
 	"io/fs"
 	"log/slog"
 	"os"
@@ -74,7 +75,7 @@ func NewIndexer(client *FalkorClient, embedder Embedder, workers int, opts ...In
 		client:   client,
 		embedder: embedder,
 		workers:  workers,
-		logger:   nil,
+		logger:   slog.New(slog.NewTextHandler(io.Discard, nil)),
 	}
 	for _, opt := range opts {
 		opt(idx)
