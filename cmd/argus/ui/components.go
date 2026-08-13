@@ -4,9 +4,9 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/charmbracelet/bubbles/viewport"
-	tea "github.com/charmbracelet/bubbletea"
-	"github.com/charmbracelet/lipgloss"
+	"charm.land/bubbles/v2/viewport"
+	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
 
 	argus "github.com/akhilparakka/argus"
 )
@@ -38,19 +38,19 @@ func (m *ComponentsModel) SetSize(w, h int) {
 	m.width = w
 	m.height = h
 	if !m.ready {
-		m.viewport = viewport.New(w, h)
+		m.viewport = viewport.New(viewport.WithWidth(w), viewport.WithHeight(h))
 		m.ready = true
 	} else {
-		m.viewport.Width = w
-		m.viewport.Height = h
+		m.viewport.SetWidth(w)
+		m.viewport.SetHeight(h)
 	}
 	m.rebuildContent()
 }
 
-// Update handles key messages for cursor movement.
+// Update handles key messages for cursor movement and forwards mouse/scroll to the viewport.
 func (m ComponentsModel) Update(msg tea.Msg) (ComponentsModel, tea.Cmd) {
 	switch msg := msg.(type) {
-	case tea.KeyMsg:
+	case tea.KeyPressMsg:
 		switch msg.String() {
 		case "up", "k":
 			if m.cursor > 0 {
@@ -66,7 +66,11 @@ func (m ComponentsModel) Update(msg tea.Msg) (ComponentsModel, tea.Cmd) {
 			}
 		}
 	}
-	return m, nil
+
+	// Forward mouse/scroll to the viewport so it handles wheel events
+	var cmd tea.Cmd
+	m.viewport, cmd = m.viewport.Update(msg)
+	return m, cmd
 }
 
 // ensureCursorVisible adjusts viewport offset so the cursor row is visible.
@@ -75,9 +79,9 @@ func (m *ComponentsModel) ensureCursorVisible() {
 	cursorTop := 2 + m.cursor*3
 	cursorBottom := cursorTop + 2 // the 3 lines for this component
 
-	if cursorTop < m.viewport.YOffset {
+	if cursorTop < m.viewport.YOffset() {
 		m.viewport.SetYOffset(cursorTop)
-	} else if cursorBottom > m.viewport.YOffset+m.height {
+	} else if cursorBottom > m.viewport.YOffset()+m.height {
 		m.viewport.SetYOffset(cursorBottom - m.height)
 	}
 }

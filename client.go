@@ -268,7 +268,7 @@ func (c *FalkorClient) SearchCodeSemantic(_ context.Context, workspaceID string,
 		CALL db.idx.vector.queryNodes('Code', 'code_embedding', %d, %s)
 		YIELD node AS c, score
 		WHERE c.workspace_id = $wid
-		  AND c.kind <> 'file' AND c.kind <> 'component'
+		  AND c.kind <> 'file'
 		  %s
 		RETURN toString(id(c)) AS uid,
 		       c.name AS name,
@@ -316,7 +316,7 @@ func (c *FalkorClient) SearchCodeBM25(_ context.Context, workspaceID, query, kin
 		CALL db.idx.fulltext.queryNodes('Code', $q)
 		YIELD node AS c, score
 		WHERE c.workspace_id = $wid
-		  AND c.kind <> 'file' AND c.kind <> 'component'
+		  AND c.kind <> 'file'
 		  %s
 		RETURN toString(id(c)) AS uid,
 		       c.name AS name,

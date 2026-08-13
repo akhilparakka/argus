@@ -6,9 +6,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/charmbracelet/bubbles/spinner"
-	tea "github.com/charmbracelet/bubbletea"
-	"github.com/charmbracelet/lipgloss"
+	"charm.land/bubbles/v2/spinner"
+	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
 
 	argus "github.com/akhilparakka/argus"
 )
@@ -62,8 +62,7 @@ type TUIConfig struct {
 
 // NewTUIModel creates the main TUI model.
 func NewTUIModel(cfg TUIConfig, client *argus.FalkorClient, embedder argus.Embedder) TUIModel {
-	sp := spinner.New()
-	sp.Spinner = spinner.MiniDot
+	sp := spinner.New(spinner.WithSpinner(spinner.MiniDot))
 	sp.Style = lipgloss.NewStyle().Foreground(lipgloss.Color("6"))
 
 	builder := argus.NewCodeContextBuilder(client, embedder, cfg.RerankURL, cfg.RerankToken)
@@ -136,7 +135,7 @@ func (m TUIModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.layout()
 		return m, nil
 
-	case tea.KeyMsg:
+	case tea.KeyPressMsg:
 		switch msg.String() {
 		case "ctrl+c":
 			return m, tea.Quit
@@ -185,22 +184,42 @@ func (m TUIModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 	}
 
-	// Forward to sub-models in main state (focus-based routing)
+	// Forward to sub-models in main state (focus-based routing for keys, both for mouse)
 	if m.state == stateMain {
 		var cmd tea.Cmd
 
-		keyMsg, isKey := msg.(tea.KeyMsg)
+		isKey := false
+		isMouse := false
+		switch msg.(type) {
+		case tea.KeyPressMsg:
+			isKey = true
+		case tea.MouseClickMsg, tea.MouseReleaseMsg, tea.MouseWheelMsg, tea.MouseMotionMsg:
+			isMouse = true
+		}
 
-		if isKey && m.showComponents && !m.focusChat {
-			// Components panel is focused — all keys go to components
-			if keyMsg.Type == tea.KeyEsc {
-				m.focusChat = true
-				return m, nil
+		if m.showComponents {
+			// Components visible: route keys by focus, route mouse to both
+			if isMouse {
+				// Forward mouse to both — each viewport handles its own hit-testing
+				m.components, cmd = m.components.Update(msg)
+				cmds = append(cmds, cmd)
+				m.chat, cmd = m.chat.Update(msg)
+				cmds = append(cmds, cmd)
+			} else if isKey && !m.focusChat {
+				// Components panel is focused — all keys go to components
+				if msg.(tea.KeyPressMsg).String() == "esc" {
+					m.focusChat = true
+					return m, nil
+				}
+				m.components, cmd = m.components.Update(msg)
+				cmds = append(cmds, cmd)
+			} else {
+				// Chat focused or non-key message → forward to chat
+				m.chat, cmd = m.chat.Update(msg)
+				cmds = append(cmds, cmd)
 			}
-			m.components, cmd = m.components.Update(msg)
-			cmds = append(cmds, cmd)
 		} else {
-			// Chat focused or non-key message → forward to chat
+			// Components hidden: all to chat
 			m.chat, cmd = m.chat.Update(msg)
 			cmds = append(cmds, cmd)
 		}
@@ -249,14 +268,19 @@ func (m *TUIModel) layout() {
 }
 
 // View renders the full TUI.
-func (m TUIModel) View() string {
+func (m TUIModel) View() tea.View {
+	var v tea.View
 	switch m.state {
 	case stateIndexing:
-		return m.indexingView()
+		v = tea.NewView(m.indexingView())
 	case stateMain:
-		return m.mainView()
+		v = tea.NewView(m.mainView())
+	default:
+		v = tea.NewView("")
 	}
-	return ""
+	v.AltScreen = true
+	v.MouseMode = tea.MouseModeCellMotion
+	return v
 }
 
 func (m TUIModel) indexingView() string {
@@ -294,9 +318,9 @@ func (m TUIModel) mainView() string {
 		Foreground(lipgloss.Color("8")).
 		Width(m.width)
 
-	helpText := "Tab: comps | Ctrl+C: quit"
+	helpText := "Tab: comps | Ctrl+Y: copy | Ctrl+C: quit"
 	if m.showComponents {
-		helpText = "Esc: chat | Tab: hide | Ctrl+C: quit"
+		helpText = "Esc: chat | Tab: hide | Ctrl+Y: copy | Ctrl+C: quit"
 	}
 
 	// Status left, help right

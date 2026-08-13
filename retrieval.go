@@ -95,9 +95,10 @@ func (b *CodeContextBuilder) Build(ctx context.Context, params CodeContextBuilde
 		return CodeContext{}, fmt.Errorf("embed query: %w", err)
 	}
 
-	// 2. Concurrent semantic + BM25 search over :Code nodes.
-	// Failures in either search are logged but not fatal — we still fuse what we have.
+	// 2. Concurrent semantic + BM25 + component tree fetch.
+	// Failures in any search are logged but not fatal — we still fuse what we have.
 	var semanticNodes, bm25Nodes []CodeNode
+	var components []ComponentNode
 	eg, egctx := errgroup.WithContext(ctx)
 	eg.Go(func() error {
 		var err error
@@ -114,6 +115,15 @@ func (b *CodeContextBuilder) Build(ctx context.Context, params CodeContextBuilde
 		bm25Nodes, err = b.client.SearchCodeBM25(egctx, params.WorkspaceID, bm25Query, "", defaultBM25SearchLimit)
 		if err != nil {
 			// Silently continue with empty BM25 results.
+		}
+		return nil
+	})
+
+	eg.Go(func() error {
+		var err error
+		components, err = b.client.GetComponentTree(egctx, params.WorkspaceID)
+		if err != nil {
+			// Silently continue without component context.
 		}
 		return nil
 	})
@@ -178,7 +188,7 @@ func (b *CodeContextBuilder) Build(ctx context.Context, params CodeContextBuilde
 		Nodes:       fused,
 		Query:       params.Query,
 		WorkspaceID: params.WorkspaceID,
-		Content:     buildCodeContext(fused, params.Query),
+		Content:     buildCodeContext(fused, components, params.Query),
 	}
 
 	return codeCtx, nil
@@ -238,12 +248,42 @@ func fusionCodeNodes(semantic, bm25, callgraph []CodeNode, k int) []CodeNode {
 }
 
 // buildCodeContext formats code nodes into an LLM-ready context string.
-func buildCodeContext(nodes []CodeNode, query string) string {
-	if len(nodes) == 0 {
+func buildCodeContext(nodes []CodeNode, components []ComponentNode, query string) string {
+	if len(nodes) == 0 && len(components) == 0 {
 		return "No relevant code symbols found for the query."
 	}
 
 	var b strings.Builder
+
+	// Component overview — gives LLM architectural context.
+	if len(components) > 0 {
+		fmt.Fprintln(&b, "PROJECT COMPONENTS (architectural overview)")
+		fmt.Fprintln(&b, strings.Repeat("\u2500", defaultContextSeparatorWidth))
+		for _, c := range components {
+			role := c.Role
+			if role == "" {
+				role = "UNKNOWN"
+			}
+			fmt.Fprintf(&b, "\n[%s] %s", role, c.Name)
+			if c.Description != "" {
+				fmt.Fprintf(&b, " — %s", c.Description)
+			}
+			fmt.Fprintln(&b)
+			fmt.Fprintf(&b, "  path: %s | symbols: %d\n", c.FilePath, len(c.Symbols))
+			if len(c.Downstream) > 0 {
+				fmt.Fprintf(&b, "  depends on: %s\n", strings.Join(c.Downstream, ", "))
+			}
+			if len(c.Upstream) > 0 {
+				fmt.Fprintf(&b, "  used by:    %s\n", strings.Join(c.Upstream, ", "))
+			}
+		}
+		fmt.Fprintln(&b)
+	}
+
+	if len(nodes) == 0 {
+		return b.String()
+	}
+
 	fmt.Fprintf(&b, "RELEVANT CODE SYMBOLS for query: %q\n", query)
 	fmt.Fprintln(&b, strings.Repeat("\u2500", defaultContextSeparatorWidth))
 

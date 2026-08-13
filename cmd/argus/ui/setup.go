@@ -6,10 +6,10 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/charmbracelet/bubbles/spinner"
-	"github.com/charmbracelet/bubbles/textinput"
-	tea "github.com/charmbracelet/bubbletea"
-	"github.com/charmbracelet/lipgloss"
+	"charm.land/bubbles/v2/spinner"
+	"charm.land/bubbles/v2/textinput"
+	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
 )
 
 const banner = `
@@ -158,8 +158,7 @@ func initialSetupModel() setupModel {
 		result.CodebasePath = cwd
 	}
 
-	sp := spinner.New()
-	sp.Spinner = spinner.MiniDot
+	sp := spinner.New(spinner.WithSpinner(spinner.MiniDot))
 	sp.Style = spinnerStyle
 
 	m := setupModel{
@@ -176,13 +175,16 @@ func (m setupModel) newInputForField(i int) textinput.Model {
 	ti := textinput.New()
 	ti.Focus()
 	ti.CharLimit = 256
-	ti.Width = 50
+	ti.SetWidth(50)
 	ti.Placeholder = m.fields[i].Placeholder
 	ti.Prompt = "> "
-	ti.PromptStyle = lipgloss.NewStyle().Foreground(colorCursor)
-	ti.Cursor.Style = lipgloss.NewStyle().Foreground(colorCursor)
-	ti.TextStyle = lipgloss.NewStyle().Foreground(colorText)
-	ti.PlaceholderStyle = lipgloss.NewStyle().Foreground(colorMuted)
+	styles := textinput.DefaultDarkStyles()
+	styles.Focused.Prompt = lipgloss.NewStyle().Foreground(colorCursor)
+	styles.Focused.Text = lipgloss.NewStyle().Foreground(colorText)
+	styles.Focused.Placeholder = lipgloss.NewStyle().Foreground(colorMuted)
+	styles.Cursor.Color = colorCursor
+	styles.Blurred = styles.Focused
+	ti.SetStyles(styles)
 
 	switch i {
 	case 0:
@@ -209,8 +211,8 @@ func (m setupModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	var cmd tea.Cmd
 
 	switch msg := msg.(type) {
-	case tea.KeyMsg:
-		switch msg.Type {
+	case tea.KeyPressMsg:
+		switch msg.Key().Code {
 		case tea.KeyEnter:
 			val := strings.TrimSpace(m.input.Value())
 			if val == "" {
@@ -241,7 +243,12 @@ func (m setupModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.statusMsg = ""
 			return m, textinput.Blink
 
-		case tea.KeyCtrlC, tea.KeyEsc:
+		case tea.KeyEsc:
+			m.quitting = true
+			return m, tea.Quit
+		}
+		// Also handle ctrl+c via string match
+		if msg.String() == "ctrl+c" {
 			m.quitting = true
 			return m, tea.Quit
 		}
@@ -255,12 +262,12 @@ func (m setupModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	return m, cmd
 }
 
-func (m setupModel) View() string {
+func (m setupModel) View() tea.View {
 	if m.quitting {
-		return ""
+		return tea.NewView("")
 	}
 	if m.done {
-		return ""
+		return tea.NewView("")
 	}
 
 	f := m.fields[m.idx]
@@ -307,12 +314,14 @@ func (m setupModel) View() string {
 	}
 	spacer := strings.Repeat("\n", spacerHeight)
 
-	return lipgloss.JoinVertical(
+	v := tea.NewView(lipgloss.JoinVertical(
 		lipgloss.Left,
 		top,
 		spacer,
 		bottom,
-	)
+	))
+	v.AltScreen = true
+	return v
 }
 
 // configPath returns the path where config will be saved.
@@ -326,7 +335,7 @@ func configPath() string {
 
 // RunSetup runs the interactive setup wizard and returns collected config values.
 func RunSetup() (*SetupResult, error) {
-	p := tea.NewProgram(initialSetupModel(), tea.WithAltScreen())
+	p := tea.NewProgram(initialSetupModel())
 	m, err := p.Run()
 	if err != nil {
 		return nil, err

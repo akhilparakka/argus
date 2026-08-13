@@ -6,11 +6,13 @@ import (
 	"strings"
 	"time"
 
-	"github.com/charmbracelet/bubbles/spinner"
-	"github.com/charmbracelet/bubbles/textinput"
-	"github.com/charmbracelet/bubbles/viewport"
-	tea "github.com/charmbracelet/bubbletea"
-	"github.com/charmbracelet/lipgloss"
+	"github.com/atotto/clipboard"
+	"github.com/charmbracelet/x/ansi"
+	"charm.land/bubbles/v2/spinner"
+	"charm.land/bubbles/v2/textinput"
+	"charm.land/bubbles/v2/viewport"
+	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
 
 	argus "github.com/akhilparakka/argus"
 )
@@ -110,6 +112,9 @@ var (
 	chatErrorStyle = lipgloss.NewStyle().
 			Foreground(cError).
 			Bold(true)
+
+	highlightStyle = lipgloss.NewStyle().
+			Background(cAccentDim)
 )
 
 // ── Markdown cleaner ───────────────────────────────────────────────────
@@ -142,17 +147,23 @@ type chatResultMsg struct {
 
 // ChatModel is the chat pane.
 type ChatModel struct {
-	input     textinput.Model
-	viewport  viewport.Model
-	history   []ChatResult
-	expanded  map[int]bool // which cards have sources expanded
-	loading   bool
-	spinner   spinner.Model
-	engine    *ChatEngine
-	workspace string
-	width     int
-	height    int
-	ready     bool
+	input      textinput.Model
+	viewport   viewport.Model
+	history    []ChatResult
+	expanded   map[int]bool // which cards have sources expanded
+	loading    bool
+	spinner    spinner.Model
+	engine     *ChatEngine
+	workspace  string
+	width      int
+	height     int
+	ready      bool
+	// mouse selection state
+	selStart   [2]int // {x, y} in content coordinates
+	selEnd     [2]int
+	selActive  bool
+	// plain text copy of viewport content (without ANSI) for highlight maths
+	rawLines   []string
 }
 
 func NewChatModel(engine *ChatEngine, workspace string) ChatModel {
@@ -161,12 +172,14 @@ func NewChatModel(engine *ChatEngine, workspace string) ChatModel {
 	ti.Focus()
 	ti.CharLimit = 2000
 	ti.Prompt = "> "
-	ti.PromptStyle = lipgloss.NewStyle().Foreground(cAccent)
-	ti.TextStyle = lipgloss.NewStyle().Foreground(cText)
-	ti.PlaceholderStyle = lipgloss.NewStyle().Foreground(cDim)
+	styles := textinput.DefaultDarkStyles()
+	styles.Focused.Prompt = lipgloss.NewStyle().Foreground(cAccent)
+	styles.Focused.Text = lipgloss.NewStyle().Foreground(cText)
+	styles.Focused.Placeholder = lipgloss.NewStyle().Foreground(cDim)
+	styles.Blurred = styles.Focused
+	ti.SetStyles(styles)
 
-	sp := spinner.New()
-	sp.Spinner = spinner.Dot
+	sp := spinner.New(spinner.WithSpinner(spinner.Dot))
 	sp.Style = lipgloss.NewStyle().Foreground(cAccent)
 
 	return ChatModel{
@@ -189,19 +202,21 @@ func (m *ChatModel) SetSize(w, h int) {
 	}
 
 	if !m.ready {
-		m.viewport = viewport.New(w, vpHeight)
-		m.viewport.SetContent(m.welcomeText())
+		m.viewport = viewport.New(viewport.WithWidth(w), viewport.WithHeight(vpHeight))
+		welcome := m.welcomeText()
+		m.viewport.SetContent(welcome)
+		m.rawLines = strings.Split(ansi.Strip(welcome), "\n")
 		m.ready = true
 	} else {
-		oldWidth := m.viewport.Width
-		m.viewport.Width = w
-		m.viewport.Height = vpHeight
+		oldWidth := m.viewport.Width()
+		m.viewport.SetWidth(w)
+		m.viewport.SetHeight(vpHeight)
 		if w != oldWidth {
 			m.rebuildViewport()
 		}
 	}
 
-	m.input.Width = w - 6
+	m.input.SetWidth(w - 6)
 }
 
 func (m ChatModel) welcomeText() string {
@@ -265,14 +280,14 @@ func (m ChatModel) Update(msg tea.Msg) (ChatModel, tea.Cmd) {
 			cmds = append(cmds, cmd)
 		}
 
-	case tea.KeyMsg:
+	case tea.KeyPressMsg:
 		if m.loading {
-			if msg.Type == tea.KeyCtrlC {
+			if msg.String() == "ctrl+c" {
 				return m, tea.Quit
 			}
 			return m, nil
 		}
-		// Toggle sources with Ctrl+e (won't conflict with typing 'e')
+		// Toggle sources with Ctrl+e
 		if msg.String() == "ctrl+e" {
 			if len(m.history) > 0 {
 				lastIdx := len(m.history) - 1
@@ -281,7 +296,24 @@ func (m ChatModel) Update(msg tea.Msg) (ChatModel, tea.Cmd) {
 			}
 			return m, nil
 		}
-		switch msg.Type {
+		// Copy selected text or visible viewport with Ctrl+y
+		if msg.String() == "ctrl+y" {
+			text := m.getSelectedText()
+			if text == "" {
+				text = ansi.Strip(m.viewport.GetContent())
+			}
+			if text != "" {
+				return m, tea.Sequence(
+					tea.SetClipboard(text),
+					func() tea.Msg {
+						_ = clipboard.WriteAll(text)
+						return nil
+					},
+				)
+			}
+			return m, nil
+		}
+		switch msg.Key().Code {
 		case tea.KeyEnter:
 			query := strings.TrimSpace(m.input.Value())
 			if query == "" {
@@ -289,8 +321,46 @@ func (m ChatModel) Update(msg tea.Msg) (ChatModel, tea.Cmd) {
 			}
 			m.input.SetValue("")
 			m.loading = true
+			m.clearSelection()
 			cmds = append(cmds, m.executeQuery(query), m.spinner.Tick)
 			return m, tea.Batch(cmds...)
+		}
+
+	// Mouse click starts selection
+	case tea.MouseClickMsg:
+		if msg.Button == tea.MouseLeft {
+			m.selStart = [2]int{msg.X, msg.Y}
+			m.selEnd = m.selStart
+			m.selActive = true
+			m.applyHighlight()
+			return m, nil
+		}
+
+	// Mouse drag updates selection end
+	case tea.MouseMotionMsg:
+		if m.selActive && msg.Button == tea.MouseLeft {
+			m.selEnd = [2]int{msg.X, msg.Y}
+			m.applyHighlight()
+			return m, nil
+		}
+
+	// Mouse release: stop selection and optionally copy
+	case tea.MouseReleaseMsg:
+		if m.selActive && msg.Button == tea.MouseLeft {
+			m.selEnd = [2]int{msg.X, msg.Y}
+			m.selActive = false
+			m.applyHighlight()
+			selected := m.getSelectedText()
+			if selected != "" {
+				return m, tea.Sequence(
+					tea.SetClipboard(selected),
+					func() tea.Msg {
+						_ = clipboard.WriteAll(selected)
+						return nil
+					},
+				)
+			}
+			return m, nil
 		}
 	}
 
@@ -334,7 +404,9 @@ func (m *ChatModel) rebuildViewport() {
 	for i, r := range m.history {
 		b.WriteString(m.renderCard(i, r))
 	}
-	m.viewport.SetContent(b.String())
+	content := b.String()
+	m.viewport.SetContent(content)
+	m.rawLines = strings.Split(ansi.Strip(content), "\n")
 }
 
 func (m *ChatModel) renderCard(idx int, r ChatResult) string {
@@ -442,4 +514,128 @@ func (m ChatModel) View() string {
 	inputBox := chatInputStyle.Width(m.width - 2).Render(inputLine)
 
 	return lipgloss.JoinVertical(lipgloss.Left, vpView, inputBox)
+}
+
+// clearSelection resets the mouse selection state and restores the styled content.
+func (m *ChatModel) clearSelection() {
+	m.selActive = false
+	m.selStart = [2]int{-1, -1}
+	m.selEnd = [2]int{-1, -1}
+	m.rebuildViewport()
+}
+
+// applyHighlight rebuilds the viewport content with visual selection highlight.
+// When there is no selection it restores the styled content via rebuildViewport().
+func (m *ChatModel) applyHighlight() {
+	if len(m.rawLines) == 0 {
+		return
+	}
+
+	// No selection → restore styled view.
+	if m.selStart == m.selEnd && !m.selActive {
+		m.rebuildViewport()
+		return
+	}
+
+	startX, startY := m.selStart[0], m.selStart[1]
+	endX, endY := m.selEnd[0], m.selEnd[1]
+	if startY > endY || (startY == endY && startX > endX) {
+		startX, endX = endX, startX
+		startY, endY = endY, startY
+	}
+
+	borderOffX, borderOffY := 1, 1
+	yOffset := m.viewport.YOffset()
+
+	var out strings.Builder
+	for vy, line := range m.rawLines {
+		termY := vy + borderOffY - yOffset
+		if termY < startY || termY > endY {
+			out.WriteString(line)
+		} else {
+			sx := startX - borderOffX
+			if termY > startY {
+				sx = 0
+			}
+			ex := endX - borderOffX + 1 // inclusive
+			if termY < endY {
+				ex = len(line)
+			}
+			if sx < 0 {
+				sx = 0
+			}
+			if ex > len(line) {
+				ex = len(line)
+			}
+
+			if sx < ex {
+				if sx > 0 {
+					out.WriteString(line[:sx])
+				}
+				out.WriteString(highlightStyle.Render(line[sx:ex]))
+				if ex < len(line) {
+					out.WriteString(line[ex:])
+				}
+			} else {
+				out.WriteString(line)
+			}
+		}
+		if vy < len(m.rawLines)-1 {
+			out.WriteString("\n")
+		}
+	}
+	m.viewport.SetContent(out.String())
+}
+
+// getSelectedText extracts the text between selStart and selEnd from the
+// viewport content.  Coordinates are terminal-relative; we approximate the
+// viewport origin as (1,1) to account for the single-char border.
+func (m *ChatModel) getSelectedText() string {
+	if m.selStart == m.selEnd && !m.selActive {
+		return ""
+	}
+
+	startX, startY := m.selStart[0], m.selStart[1]
+	endX, endY := m.selEnd[0], m.selEnd[1]
+	if startY > endY || (startY == endY && startX > endX) {
+		startX, endX = endX, startX
+		startY, endY = endY, startY
+	}
+
+	// Approximate: viewport content starts one cell in from the panel border.
+	borderOffX, borderOffY := 1, 1
+
+	lines := strings.Split(m.viewport.GetContent(), "\n")
+	yOffset := m.viewport.YOffset()
+
+	var b strings.Builder
+	for y := startY; y <= endY; y++ {
+		vy := y - borderOffY + yOffset
+		if vy < 0 || vy >= len(lines) {
+			continue
+		}
+		line := ansi.Strip(lines[vy])
+
+		sx := startX - borderOffX
+		ex := endX - borderOffX + 1 // inclusive
+		if y > startY {
+			sx = 0
+		}
+		if y < endY {
+			ex = len(line)
+		}
+		if sx < 0 {
+			sx = 0
+		}
+		if ex > len(line) {
+			ex = len(line)
+		}
+		if sx < ex {
+			b.WriteString(line[sx:ex])
+		}
+		if y < endY {
+			b.WriteString("\n")
+		}
+	}
+	return b.String()
 }
