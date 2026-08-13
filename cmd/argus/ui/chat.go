@@ -158,8 +158,8 @@ type ChatModel struct {
 	width      int
 	height     int
 	ready      bool
-	// mouse selection state
-	selStart   [2]int // {x, y} in content coordinates
+	// mouse selection state (stored in CONTENT coordinates, not terminal coordinates)
+	selStart   [2]int // {contentX, contentY} — content line indices
 	selEnd     [2]int
 	selActive  bool
 	// plain text copy of viewport content (without ANSI) for highlight maths
@@ -326,20 +326,38 @@ func (m ChatModel) Update(msg tea.Msg) (ChatModel, tea.Cmd) {
 			return m, tea.Batch(cmds...)
 		}
 
-	// Mouse click starts selection
+	// Mouse click starts selection — store in CONTENT coordinates
 	case tea.MouseClickMsg:
 		if msg.Button == tea.MouseLeft {
-			m.selStart = [2]int{msg.X, msg.Y}
+			m.selStart = [2]int{msg.X - 1, msg.Y - 1 + m.viewport.YOffset()}
 			m.selEnd = m.selStart
 			m.selActive = true
 			m.applyHighlight()
 			return m, nil
 		}
 
-	// Mouse drag updates selection end
+	// Mouse drag updates selection end and auto-scrolls at edges
 	case tea.MouseMotionMsg:
 		if m.selActive && msg.Button == tea.MouseLeft {
-			m.selEnd = [2]int{msg.X, msg.Y}
+			// Store in content coordinates
+			m.selEnd = [2]int{msg.X - 1, msg.Y - 1 + m.viewport.YOffset()}
+
+			// Auto-scroll when dragging near viewport edges
+			contentTop := 1     // just inside top border
+			contentBottom := m.viewport.Height() - 2 // just above bottom edge
+			if msg.Y <= contentTop && m.viewport.YOffset() > 0 {
+				m.viewport.ScrollUp(1)
+			} else if msg.Y >= contentBottom {
+				// Approximate max offset: total lines - visible height
+				maxOffset := len(m.rawLines) - m.viewport.Height()
+				if maxOffset < 0 {
+					maxOffset = 0
+				}
+				if m.viewport.YOffset() < maxOffset {
+					m.viewport.ScrollDown(1)
+				}
+			}
+
 			m.applyHighlight()
 			return m, nil
 		}
@@ -347,7 +365,7 @@ func (m ChatModel) Update(msg tea.Msg) (ChatModel, tea.Cmd) {
 	// Mouse release: stop selection and optionally copy
 	case tea.MouseReleaseMsg:
 		if m.selActive && msg.Button == tea.MouseLeft {
-			m.selEnd = [2]int{msg.X, msg.Y}
+			m.selEnd = [2]int{msg.X - 1, msg.Y - 1 + m.viewport.YOffset()}
 			m.selActive = false
 			m.applyHighlight()
 			selected := m.getSelectedText()
@@ -544,40 +562,44 @@ func (m *ChatModel) applyHighlight() {
 		startY, endY = endY, startY
 	}
 
-	borderOffX, borderOffY := 1, 1
 	yOffset := m.viewport.YOffset()
 
 	var out strings.Builder
 	for vy, line := range m.rawLines {
-		termY := vy + borderOffY - yOffset
-		if termY < startY || termY > endY {
+		// Determine if this line is in the visible viewport
+		termY := vy - yOffset
+		if termY < 0 || termY >= m.viewport.Height() {
 			out.WriteString(line)
 		} else {
-			sx := startX - borderOffX
-			if termY > startY {
-				sx = 0
-			}
-			ex := endX - borderOffX + 1 // inclusive
-			if termY < endY {
-				ex = len(line)
-			}
-			if sx < 0 {
-				sx = 0
-			}
-			if ex > len(line) {
-				ex = len(line)
-			}
-
-			if sx < ex {
-				if sx > 0 {
-					out.WriteString(line[:sx])
-				}
-				out.WriteString(highlightStyle.Render(line[sx:ex]))
-				if ex < len(line) {
-					out.WriteString(line[ex:])
-				}
-			} else {
+			if vy < startY || vy > endY {
 				out.WriteString(line)
+			} else {
+				sx := startX
+				if vy > startY {
+					sx = 0
+				}
+				ex := endX + 1 // inclusive
+				if vy < endY {
+					ex = len(line)
+				}
+				if sx < 0 {
+					sx = 0
+				}
+				if ex > len(line) {
+					ex = len(line)
+				}
+
+				if sx < ex {
+					if sx > 0 {
+						out.WriteString(line[:sx])
+					}
+					out.WriteString(highlightStyle.Render(line[sx:ex]))
+					if ex < len(line) {
+						out.WriteString(line[ex:])
+					}
+				} else {
+					out.WriteString(line)
+				}
 			}
 		}
 		if vy < len(m.rawLines)-1 {
@@ -587,9 +609,8 @@ func (m *ChatModel) applyHighlight() {
 	m.viewport.SetContent(out.String())
 }
 
-// getSelectedText extracts the text between selStart and selEnd from the
-// viewport content.  Coordinates are terminal-relative; we approximate the
-// viewport origin as (1,1) to account for the single-char border.
+// getSelectedText extracts the text between selStart and selEnd.
+// selStart/selEnd are stored in CONTENT coordinates (line indices in rawLines).
 func (m *ChatModel) getSelectedText() string {
 	if m.selStart == m.selEnd && !m.selActive {
 		return ""
@@ -602,22 +623,15 @@ func (m *ChatModel) getSelectedText() string {
 		startY, endY = endY, startY
 	}
 
-	// Approximate: viewport content starts one cell in from the panel border.
-	borderOffX, borderOffY := 1, 1
-
-	lines := strings.Split(m.viewport.GetContent(), "\n")
-	yOffset := m.viewport.YOffset()
-
 	var b strings.Builder
 	for y := startY; y <= endY; y++ {
-		vy := y - borderOffY + yOffset
-		if vy < 0 || vy >= len(lines) {
+		if y < 0 || y >= len(m.rawLines) {
 			continue
 		}
-		line := ansi.Strip(lines[vy])
+		line := m.rawLines[y]
 
-		sx := startX - borderOffX
-		ex := endX - borderOffX + 1 // inclusive
+		sx := startX
+		ex := endX + 1 // inclusive
 		if y > startY {
 			sx = 0
 		}
