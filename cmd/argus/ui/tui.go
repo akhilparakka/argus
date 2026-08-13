@@ -47,6 +47,7 @@ type TUIModel struct {
 	indexResult    *argus.IndexResult
 	indexErr       error
 	statusMsg      string
+	showQuitDialog bool
 }
 
 // TUIConfig holds the values the TUI needs from the CLI config.
@@ -136,9 +137,23 @@ func (m TUIModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case tea.KeyPressMsg:
+		// Quit dialog handling
+		if m.showQuitDialog {
+			switch msg.String() {
+			case "y", "enter":
+				return m, tea.Quit
+			case "n", "esc", "ctrl+c":
+				m.showQuitDialog = false
+				return m, nil
+			}
+			// Ignore all other keys while dialog is open
+			return m, nil
+		}
+
 		switch msg.String() {
 		case "ctrl+c":
-			return m, tea.Quit
+			m.showQuitDialog = true
+			return m, nil
 		case "tab":
 			if m.state == stateMain {
 				if m.showComponents {
@@ -184,8 +199,8 @@ func (m TUIModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 	}
 
-	// Forward to sub-models in main state (focus-based routing for keys, both for mouse)
-	if m.state == stateMain {
+	// Forward to sub-models ONLY when dialog is not shown
+	if m.state == stateMain && !m.showQuitDialog {
 		var cmd tea.Cmd
 
 		isKey := false
@@ -280,6 +295,17 @@ func (m TUIModel) View() tea.View {
 	}
 	v.AltScreen = true
 	v.MouseMode = tea.MouseModeCellMotion
+
+	// Overlay quit dialog when active
+	if m.showQuitDialog {
+		dialogContent := m.quitDialogView()
+		overlay := tea.NewView(dialogContent)
+		overlay.AltScreen = true
+		overlay.MouseMode = tea.MouseModeCellMotion
+		// Replace the base view with the dialog
+		return overlay
+	}
+
 	return v
 }
 
@@ -334,4 +360,30 @@ func (m TUIModel) mainView() string {
 	)
 
 	return lipgloss.JoinVertical(lipgloss.Left, content, status)
+}
+
+// quitDialogView renders a centered confirmation dialog over the TUI.
+func (m TUIModel) quitDialogView() string {
+	w := 40
+	h := 5
+
+	dialogStyle := lipgloss.NewStyle().
+		Width(w).
+		Height(h).
+		Border(lipgloss.RoundedBorder()).
+		BorderForeground(cBorder).
+		Padding(1, 2).
+		Align(lipgloss.Center, lipgloss.Center)
+
+	bgStyle := lipgloss.NewStyle().
+		Width(m.width).
+		Height(m.height).
+		Align(lipgloss.Center, lipgloss.Center)
+
+	title := lipgloss.NewStyle().Foreground(cAccent).Bold(true).Render("Quit?")
+	body := lipgloss.NewStyle().Foreground(cText).Render("Are you sure you want to quit?")
+	hint := lipgloss.NewStyle().Foreground(cDim).Render("Y = yes · N = no")
+
+	dialog := dialogStyle.Render(lipgloss.JoinVertical(lipgloss.Center, title, body, hint))
+	return bgStyle.Render(dialog)
 }

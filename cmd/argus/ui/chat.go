@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/atotto/clipboard"
+	"github.com/charmbracelet/glamour"
 	"github.com/charmbracelet/x/ansi"
 	"charm.land/bubbles/v2/spinner"
 	"charm.land/bubbles/v2/textinput"
@@ -164,6 +165,8 @@ type ChatModel struct {
 	selActive  bool
 	// plain text copy of viewport content (without ANSI) for highlight maths
 	rawLines   []string
+	// glamour markdown renderer (lazy init)
+	glamourRenderer *glamour.TermRenderer
 }
 
 func NewChatModel(engine *ChatEngine, workspace string) ChatModel {
@@ -282,9 +285,7 @@ func (m ChatModel) Update(msg tea.Msg) (ChatModel, tea.Cmd) {
 
 	case tea.KeyPressMsg:
 		if m.loading {
-			if msg.String() == "ctrl+c" {
-				return m, tea.Quit
-			}
+			// ctrl+c is handled at the TUIModel level (shows quit dialog)
 			return m, nil
 		}
 		// Toggle sources with Ctrl+e
@@ -451,13 +452,12 @@ func (m *ChatModel) renderCard(idx int, r ChatResult) string {
 		meta = metaStyle.Render(srcCount + hint)
 	}
 
-	// Body (markdown cleaned)
+	// Body (markdown rendered with glamour, or plain error)
 	var body string
 	if r.Error != "" {
 		body = chatErrorStyle.Width(innerW).Render("Error: " + r.Error)
 	} else {
-		cleaned := stripMarkdown(r.Answer)
-		body = answerStyle.Width(innerW).Render(cleaned)
+		body = m.renderMarkdown(r.Answer, innerW)
 	}
 
 	// Sources (expandable, NOT in main chat space by default)
@@ -513,6 +513,29 @@ func (m *ChatModel) renderSource(src argus.CodeNode, width int) string {
 		return line + "\n" + strings.Join(extra, "\n")
 	}
 	return line
+}
+
+func (m *ChatModel) renderMarkdown(md string, width int) string {
+	if md == "" {
+		return ""
+	}
+	// Lazy-init glamour renderer with dark theme and word wrap
+	if m.glamourRenderer == nil {
+		r, err := glamour.NewTermRenderer(
+			glamour.WithAutoStyle(),
+			glamour.WithWordWrap(width),
+		)
+		if err != nil {
+			// Fallback to stripped markdown
+			return answerStyle.Width(width).Render(stripMarkdown(md))
+		}
+		m.glamourRenderer = r
+	}
+	rendered, err := m.glamourRenderer.Render(md)
+	if err != nil {
+		return answerStyle.Width(width).Render(stripMarkdown(md))
+	}
+	return rendered
 }
 
 func (m ChatModel) View() string {
