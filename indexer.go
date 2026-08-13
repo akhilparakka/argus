@@ -509,6 +509,35 @@ func (idx *Indexer) Index(ctx context.Context, req IndexRequest) (*IndexResult, 
 			}
 			idx.logger.Info("phase 9: LLM enrichment done", "enriched", len(enrichments), "elapsed", time.Since(start))
 		}
+
+		// 10. Embed enriched components so they surface in semantic search.
+		if len(enrichments) > 0 {
+			idx.logger.Info("phase 10: embedding enriched components", "components", len(components))
+			for i := range components {
+				if e, ok := enrichments[components[i].FilePath]; ok {
+					components[i].Name = e.Name
+					components[i].Role = e.Role
+					components[i].DocComment = e.Description
+				}
+			}
+			texts := make([]string, len(components))
+			for i := range components {
+				texts[i] = describeForEmbedding(&components[i])
+			}
+			embeddings, err := embedParallel(ctx, idx.embedder, texts, 4)
+			if err != nil {
+				idx.logger.Warn("component embedding failed", "error", err)
+			} else if len(embeddings) == len(components) {
+				for i := range components {
+					components[i].Embedding = embeddings[i]
+				}
+				if _, err := idx.client.UpsertCodeNodeBatch(ctx, components); err != nil {
+					idx.logger.Warn("component embedding update failed", "error", err)
+				} else {
+					idx.logger.Info("phase 10: component embedding done", "embedded", len(components), "elapsed", time.Since(start))
+				}
+			}
+		}
 	}
 
 	idx.logger.Info("indexing complete",
@@ -808,6 +837,16 @@ func buildImportPath(roots map[Language]string, lang Language, projectPath, file
 // Pattern: [doc comment]. [kind] [name] [on receiver]. [signature]. [in file_path]
 func describeForEmbedding(sym *CodeNode) string {
 	var parts []string
+	if sym.Kind == "component" {
+		if sym.Role != "" {
+			parts = append(parts, sym.Role)
+		}
+		parts = append(parts, "component", sym.Name)
+		if sym.DocComment != "" {
+			parts = append(parts, sym.DocComment)
+		}
+		return strings.Join(parts, ". ")
+	}
 	if sym.DocComment != "" {
 		parts = append(parts, sym.DocComment+".")
 	}

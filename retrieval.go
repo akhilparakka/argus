@@ -183,12 +183,27 @@ func (b *CodeContextBuilder) Build(ctx context.Context, params CodeContextBuilde
 		fused = fused[:defaultFinalResultCap]
 	}
 
-	// 6. Format into LLM-ready context.
+	// 6. Separate component nodes from symbol nodes in fused results.
+	var symbolNodes []CodeNode
+	var resultCompNodes []CodeNode
+	for _, n := range fused {
+		if n.Kind == "component" {
+			resultCompNodes = append(resultCompNodes, n)
+		} else {
+			symbolNodes = append(symbolNodes, n)
+		}
+	}
+
+	// 7. Build project summary and filter components to only those that matched.
+	summary := buildProjectSummary(components)
+	matchedComponents := filterComponentsByResults(resultCompNodes, components)
+
+	// 8. Format into LLM-ready context.
 	codeCtx := CodeContext{
 		Nodes:       fused,
 		Query:       params.Query,
 		WorkspaceID: params.WorkspaceID,
-		Content:     buildCodeContext(fused, components, params.Query),
+		Content:     buildCodeContext(symbolNodes, matchedComponents, summary, params.Query),
 	}
 
 	return codeCtx, nil
@@ -247,17 +262,159 @@ func fusionCodeNodes(semantic, bm25, callgraph []CodeNode, k int) []CodeNode {
 	return out
 }
 
+// buildProjectSummary generates a concise 1-line project overview from component stats.
+func buildProjectSummary(components []ComponentNode) string {
+	if len(components) == 0 {
+		return ""
+	}
+
+	roleCounts := make(map[string]int)
+	var langs []string
+	seenLang := make(map[string]bool)
+	for _, c := range components {
+		role := c.Role
+		if role == "" {
+			continue
+		}
+		roleCounts[role]++
+		for _, sym := range c.Symbols {
+			ext := detectLangFromQName(sym)
+			if ext != "" && !seenLang[ext] {
+				langs = append(langs, ext)
+				seenLang[ext] = true
+			}
+		}
+	}
+
+	type roleEntry struct {
+		role  string
+		count int
+	}
+	var entries []roleEntry
+	for role, count := range roleCounts {
+		entries = append(entries, roleEntry{role, count})
+	}
+	sort.Slice(entries, func(i, j int) bool {
+		return entries[i].count > entries[j].count
+	})
+
+	const maxRoles = 8
+	var roles []string
+	for i, e := range entries {
+		if i >= maxRoles {
+			roles = append(roles, fmt.Sprintf("+%d more", len(entries)-maxRoles))
+			break
+		}
+		roles = append(roles, fmt.Sprintf("%s (%d)", e.role, e.count))
+	}
+
+	langStr := "multi-language"
+	if len(langs) == 1 {
+		langStr = langs[0]
+	} else if len(langs) > 1 {
+		sort.Strings(langs)
+		langStr = strings.Join(langs, "/")
+	}
+
+	return fmt.Sprintf("%d components (%s) — %s",
+		len(components), langStr, strings.Join(roles, ", "))
+}
+
+// detectLangFromQName guesses a language from a qualified name pattern.
+func detectLangFromQName(qname string) string {
+	if strings.Contains(qname, "::") {
+		return "Rust"
+	}
+	if strings.Contains(qname, ".py:") || strings.Contains(qname, ".py.") {
+		return "Python"
+	}
+	if strings.Contains(qname, ".js:") || strings.Contains(qname, ".jsx:") {
+		return "JavaScript"
+	}
+	if strings.Contains(qname, "/") && strings.Contains(qname, ".") {
+		return "Go"
+	}
+	return ""
+}
+
+// filterComponentsByResults returns only the components that appeared in fused results,
+// capped at maxMatchedComponents, deduplicated by name, and skipping empty/no-role components.
+func filterComponentsByResults(resultComps []CodeNode, allComps []ComponentNode) []ComponentNode {
+	if len(resultComps) == 0 {
+		return nil
+	}
+
+	const maxMatchedComponents = 8
+
+	compScore := make(map[string]float64)
+	for _, rc := range resultComps {
+		name := rc.Name
+		if name == "" {
+			continue
+		}
+		if rc.Score > compScore[name] {
+			compScore[name] = rc.Score
+		}
+	}
+
+	type compEntry struct {
+		comp  ComponentNode
+		score float64
+	}
+	var entries []compEntry
+	seenName := make(map[string]bool)
+
+	for _, c := range allComps {
+		if c.FileCount == 0 || c.Role == "" {
+			continue
+		}
+		if seenName[c.Name] {
+			continue
+		}
+		score, ok := compScore[c.Name]
+		if !ok {
+			score, ok = compScore["component:"+c.Name]
+		}
+		if !ok {
+			continue
+		}
+		seenName[c.Name] = true
+		entries = append(entries, compEntry{comp: c, score: score})
+	}
+
+	sort.Slice(entries, func(i, j int) bool {
+		return entries[i].score > entries[j].score
+	})
+
+	if len(entries) > maxMatchedComponents {
+		entries = entries[:maxMatchedComponents]
+	}
+
+	filtered := make([]ComponentNode, len(entries))
+	for i, e := range entries {
+		filtered[i] = e.comp
+	}
+	return filtered
+}
+
 // buildCodeContext formats code nodes into an LLM-ready context string.
-func buildCodeContext(nodes []CodeNode, components []ComponentNode, query string) string {
+func buildCodeContext(nodes []CodeNode, components []ComponentNode, summary string, query string) string {
 	if len(nodes) == 0 && len(components) == 0 {
 		return "No relevant code symbols found for the query."
 	}
 
 	var b strings.Builder
 
-	// Component overview — gives LLM architectural context.
+	// Tier 1: Project summary — always present, gives LLM orientation.
+	if summary != "" {
+		fmt.Fprintf(&b, "PROJECT: %s\n", summary)
+		fmt.Fprintln(&b, strings.Repeat("\u2500", defaultContextSeparatorWidth))
+		fmt.Fprintln(&b)
+	}
+
+	// Tier 2: Relevant components only — those that matched the query.
 	if len(components) > 0 {
-		fmt.Fprintln(&b, "PROJECT COMPONENTS (architectural overview)")
+		fmt.Fprintf(&b, "MATCHED COMPONENTS for query: %q\n", query)
 		fmt.Fprintln(&b, strings.Repeat("\u2500", defaultContextSeparatorWidth))
 		for _, c := range components {
 			role := c.Role
@@ -284,6 +441,7 @@ func buildCodeContext(nodes []CodeNode, components []ComponentNode, query string
 		return b.String()
 	}
 
+	// Tier 3: Relevant symbols.
 	fmt.Fprintf(&b, "RELEVANT CODE SYMBOLS for query: %q\n", query)
 	fmt.Fprintln(&b, strings.Repeat("\u2500", defaultContextSeparatorWidth))
 
