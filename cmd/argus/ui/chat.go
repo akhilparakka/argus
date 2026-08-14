@@ -159,6 +159,8 @@ type ChatModel struct {
 	width      int
 	height     int
 	ready      bool
+	scope      *argus.ComponentScope // nil = unscoped
+	scopeComp  *argus.ComponentNode  // the component being scoped to (for display)
 	// mouse selection state (stored in CONTENT coordinates, not terminal coordinates)
 	selStart   [2]int // {contentX, contentY} — content line indices
 	selEnd     [2]int
@@ -233,25 +235,46 @@ func (m ChatModel) welcomeText() string {
 	b.WriteString(welcomeTitle.Render(chatBanner))
 	b.WriteString("\n\n")
 
-	b.WriteString(welcomeBody.Width(contentWidth).Render(
-		"Ask a question about your codebase. The AI retrieves relevant symbols and synthesizes an answer.",
-	))
-	b.WriteString("\n\n")
+	if m.scopeComp != nil {
+		// Scoped welcome: show component details
+		comp := m.scopeComp
+		b.WriteString(welcomeBody.Width(contentWidth).Render(
+			fmt.Sprintf("Chatting with: %s [%s]", comp.Name, comp.Role),
+		))
+		b.WriteString("\n")
+		if comp.Description != "" {
+			b.WriteString(welcomeBody.Width(contentWidth).Render(comp.Description))
+			b.WriteString("\n")
+		}
+		b.WriteString(welcomeBody.Width(contentWidth).Render(
+			fmt.Sprintf("%d symbols | depends on: %s", comp.FileCount, strings.Join(comp.Downstream, ", ")),
+		))
+		b.WriteString("\n\n")
+		b.WriteString(welcomeBody.Render("Press Esc to return to global chat"))
+		b.WriteString("\n")
+	} else {
+		// Unscoped welcome
+		b.WriteString(welcomeBody.Width(contentWidth).Render(
+			"Ask a question about your codebase. The AI retrieves relevant symbols and synthesizes an answer.",
+		))
+		b.WriteString("\n\n")
 
-	b.WriteString(welcomeBody.Render("Commands:"))
-	b.WriteString("\n")
+		b.WriteString(welcomeBody.Render("Navigation:"))
+		b.WriteString("\n")
 
-	cmds := []struct{ key, desc string }{
-		{"/code <query>", "search code symbols"},
-		{"/components", "list detected components"},
-		{"/callgraph <func>", "show call graph"},
-		{"/stats", "code graph stats"},
-	}
+		cmds := []struct{ key, desc string }{
+			{"Tab", "open component selector"},
+			{"Enter", "select component / submit query"},
+			{"Esc", "return to global chat (when scoped)"},
+			{"Ctrl+E", "expand/collapse sources"},
+			{"Ctrl+Y", "copy selected text"},
+		}
 
-	for _, c := range cmds {
-		key := cmdKeyStyle.Render(fmt.Sprintf("%-18s", c.key))
-		desc := cmdDescStyle.Render(c.desc)
-		b.WriteString(fmt.Sprintf("  %s %s\n", key, desc))
+		for _, c := range cmds {
+			key := cmdKeyStyle.Render(fmt.Sprintf("%-18s", c.key))
+			desc := cmdDescStyle.Render(c.desc)
+			b.WriteString(fmt.Sprintf("  %s %s\n", key, desc))
+		}
 	}
 
 	return b.String()
@@ -259,6 +282,26 @@ func (m ChatModel) welcomeText() string {
 
 func (m ChatModel) Init() tea.Cmd {
 	return m.spinner.Tick
+}
+
+// SetScope sets the component scope and rebuilds the welcome screen.
+func (m *ChatModel) SetScope(comp *argus.ComponentNode) {
+	m.scopeComp = comp
+	if comp != nil {
+		m.scope = &argus.ComponentScope{
+			Name:        comp.Name,
+			IncludeDeps: true,
+			MaxDeps:     3,
+		}
+		m.input.Placeholder = fmt.Sprintf("Ask about %s...", comp.Name)
+	} else {
+		m.scope = nil
+		m.scopeComp = nil
+		m.input.Placeholder = "Ask about the codebase..."
+	}
+	m.history = nil
+	m.expanded = make(map[int]bool)
+	m.rebuildViewport()
 }
 
 func (m ChatModel) Update(msg tea.Msg) (ChatModel, tea.Cmd) {
@@ -312,6 +355,11 @@ func (m ChatModel) Update(msg tea.Msg) (ChatModel, tea.Cmd) {
 					},
 				)
 			}
+			return m, nil
+		}
+		// Clear scope with Escape (only when scoped)
+		if msg.String() == "esc" && m.scope != nil {
+			m.SetScope(nil)
 			return m, nil
 		}
 		switch msg.Key().Code {
@@ -400,10 +448,11 @@ func (m ChatModel) Update(msg tea.Msg) (ChatModel, tea.Cmd) {
 func (m *ChatModel) executeQuery(query string) tea.Cmd {
 	engine := m.engine
 	ws := m.workspace
+	scope := m.scope
 	return func() tea.Msg {
 		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 		defer cancel()
-		result, err := engine.Ask(ctx, query, ws)
+		result, err := engine.Ask(ctx, query, ws, scope)
 		return chatResultMsg{result: result, err: err}
 	}
 }
