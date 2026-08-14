@@ -39,10 +39,9 @@ type ChatResult struct {
 // Ask runs retrieval and optionally calls the LLM to synthesize an answer.
 // If no LLM provider is configured, it returns the raw formatted context as the answer.
 // An optional scope restricts retrieval to the named component and its dependencies.
-func (e *ChatEngine) Ask(ctx context.Context, query string, workspaceID string, scope *argus.ComponentScope) (ChatResult, error) {
+func (e *ChatEngine) Ask(ctx context.Context, query string, scope *argus.ComponentScope) (ChatResult, error) {
 	params := argus.CodeContextBuilderParams{
-		Query:       query,
-		WorkspaceID: workspaceID,
+		Query: query,
 	}
 	if scope != nil {
 		params.Scope = scope

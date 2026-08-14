@@ -18,7 +18,6 @@ type CodeNode struct {
 	Receiver      string    `json:"receiver,omitempty"` // methods only
 	Language      string    `json:"language"`
 	IsExported    bool      `json:"is_exported"`
-	WorkspaceID   string    `json:"workspace_id"`
 	DocComment    string    `json:"doc_comment"`
 	Role          string    `json:"role,omitempty"`
 	FileHash      string    `json:"file_hash,omitempty"` // file nodes only
@@ -37,10 +36,9 @@ type CodeEdge struct {
 
 // IndexRequest configures what to index.
 type IndexRequest struct {
-	Path        string
-	WorkspaceID string
-	Languages   []string // e.g. ["go", "rust"]
-	Ignore      []string // e.g. [".git", "vendor"]
+	Path      string
+	Languages []string // e.g. ["go", "rust"]
+	Ignore    []string // e.g. [".git", "vendor"]
 }
 
 // IndexResult reports what was indexed.

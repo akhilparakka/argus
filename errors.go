@@ -66,12 +66,10 @@ func (e ErrRetrievalTimeout) Error() string {
 }
 
 // ErrWorkspaceNotFound is returned when a workspace has no indexed code.
-type ErrWorkspaceNotFound struct {
-	WorkspaceID string
-}
+type ErrWorkspaceNotFound struct{}
 
 func (e ErrWorkspaceNotFound) Error() string {
-	return fmt.Sprintf("workspace %q has no indexed code", e.WorkspaceID)
+	return "workspace has no indexed code"
 }
 
 // ErrSymbolNotFound is returned when a specific symbol cannot be located.

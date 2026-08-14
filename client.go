@@ -82,7 +82,6 @@ func (c *FalkorClient) Graph() *falkordb.Graph { return c.graph }
 func (c *FalkorClient) Schema() error {
 	indexes := []string{
 		// Range indexes for filtering
-		"CREATE INDEX FOR (c:Code) ON (c.workspace_id)",
 		"CREATE INDEX FOR (c:Code) ON (c.kind)",
 		"CREATE INDEX FOR (c:Code) ON (c.file_path)",
 		"CREATE INDEX FOR (c:Code) ON (c.qualified_name)",
@@ -93,7 +92,7 @@ func (c *FalkorClient) Schema() error {
 
 		// Vector index for semantic search (768-dim, cosine)
 		`CREATE VECTOR INDEX FOR (c:Code) ON (c.code_embedding)
-		 OPTIONS {dimension:768, similarityFunction:'cosine'}`,
+			 OPTIONS {dimension:768, similarityFunction:'cosine'}`,
 
 		// Full-text composite index for BM25 search (single call — separate calls overwrite each other)
 		"CALL db.idx.fulltext.createNodeIndex('Code', 'name', 'qualified_name', 'signature', 'doc_comment')",
@@ -116,7 +115,6 @@ func (c *FalkorClient) UpsertCodeNode(_ context.Context, node CodeNode) (string,
 
 	query := fmt.Sprintf(`
 		MERGE (c:Code {
-			workspace_id: $wid,
 			file_path: $path,
 			qualified_name: $qname,
 			kind: $kind
@@ -148,7 +146,6 @@ func (c *FalkorClient) UpsertCodeNode(_ context.Context, node CodeNode) (string,
 	`, vecLiteral, vecLiteral)
 
 	params := map[string]any{
-		"wid":      node.WorkspaceID,
 		"path":     node.FilePath,
 		"qname":    node.QualifiedName,
 		"kind":     node.Kind,
@@ -200,13 +197,12 @@ func (c *FalkorClient) CreateCodeEdge(_ context.Context, edge CodeEdge) error {
 
 // DeleteCodeByFile removes all :Code nodes for a given file path.
 // DETACH DELETE also removes all connected edges automatically.
-func (c *FalkorClient) DeleteCodeByFile(_ context.Context, workspaceID, filePath string) error {
+func (c *FalkorClient) DeleteCodeByFile(_ context.Context, filePath string) error {
 	query := `
-		MATCH (c:Code {workspace_id: $wid, file_path: $path})
+		MATCH (c:Code {file_path: $path})
 		DETACH DELETE c
 	`
 	_, err := c.graph.Query(query, map[string]any{
-		"wid":  workspaceID,
 		"path": filePath,
 	}, nil)
 	if err != nil {
@@ -215,26 +211,13 @@ func (c *FalkorClient) DeleteCodeByFile(_ context.Context, workspaceID, filePath
 	return nil
 }
 
-// DeleteCodeByWorkspace removes ALL :Code nodes for a workspace (full reindex).
-func (c *FalkorClient) DeleteCodeByWorkspace(_ context.Context, workspaceID string) error {
-	query := `
-		MATCH (c:Code {workspace_id: $wid})
-		DETACH DELETE c
-	`
-	_, err := c.graph.Query(query, map[string]any{"wid": workspaceID}, nil)
-	if err != nil {
-		return fmt.Errorf("delete code by workspace %s: %w", workspaceID, err)
-	}
-	return nil
-}
-
 // GetFileHashes returns a map[filePath]fileHash for incremental reindexing.
-func (c *FalkorClient) GetFileHashes(_ context.Context, workspaceID string) (map[string]string, error) {
+func (c *FalkorClient) GetFileHashes(_ context.Context) (map[string]string, error) {
 	query := `
-		MATCH (c:Code {workspace_id: $wid, kind: "file"})
+		MATCH (c:Code {kind: "file"})
 		RETURN c.file_path AS path, c.file_hash AS hash
 	`
-	result, err := c.graph.Query(query, map[string]any{"wid": workspaceID}, nil)
+	result, err := c.graph.Query(query, nil, nil)
 	if err != nil {
 		return nil, fmt.Errorf("get file hashes: %w", err)
 	}
@@ -248,7 +231,7 @@ func (c *FalkorClient) GetFileHashes(_ context.Context, workspaceID string) (map
 }
 
 // SearchCodeSemantic performs vector similarity search over :Code nodes.
-func (c *FalkorClient) SearchCodeSemantic(_ context.Context, workspaceID string, embedding []float64, kind string, scopeComponentNames []string, limit int) ([]CodeNode, error) {
+func (c *FalkorClient) SearchCodeSemantic(_ context.Context, embedding []float64, kind string, scopeComponentNames []string, limit int) ([]CodeNode, error) {
 	if limit <= 0 {
 		return nil, fmt.Errorf("SearchCodeSemantic: limit must be > 0, got %d", limit)
 	}
@@ -258,7 +241,7 @@ func (c *FalkorClient) SearchCodeSemantic(_ context.Context, workspaceID string,
 
 	// Add kind filter if specified
 	kindFilter := ""
-	params := map[string]any{"wid": workspaceID}
+	params := map[string]any{}
 	if kind != "" {
 		kindFilter = "AND c.kind = $kind"
 		params["kind"] = kind
@@ -271,7 +254,7 @@ func (c *FalkorClient) SearchCodeSemantic(_ context.Context, workspaceID string,
 		// EXISTS { MATCH ... } is Neo4j-specific and not supported
 		scopeWith = `
 		WITH c, score
-		MATCH (comp:Code {workspace_id: $wid, kind: 'component'})
+		MATCH (comp:Code {kind: 'component'})
 		WHERE (c)-[:PART_OF]->(comp) AND comp.name IN $scopeNames`
 		params["scopeNames"] = scopeComponentNames
 	}
@@ -279,8 +262,7 @@ func (c *FalkorClient) SearchCodeSemantic(_ context.Context, workspaceID string,
 	query := fmt.Sprintf(`
 		CALL db.idx.vector.queryNodes('Code', 'code_embedding', %d, %s)
 		YIELD node AS c, score
-		WHERE c.workspace_id = $wid
-		  AND c.kind <> 'file'
+		WHERE c.kind <> 'file'
 		  %s
 		%s
 		RETURN toString(id(c)) AS uid,
@@ -313,13 +295,13 @@ func (c *FalkorClient) SearchCodeSemantic(_ context.Context, workspaceID string,
 }
 
 // SearchCodeBM25 performs full-text search over :Code node names.
-func (c *FalkorClient) SearchCodeBM25(_ context.Context, workspaceID, query, kind string, scopeComponentNames []string, limit int) ([]CodeNode, error) {
+func (c *FalkorClient) SearchCodeBM25(_ context.Context, queryText, kind string, scopeComponentNames []string, limit int) ([]CodeNode, error) {
 	if limit <= 0 {
 		return nil, fmt.Errorf("SearchCodeBM25: limit must be > 0, got %d", limit)
 	}
 
 	kindFilter := ""
-	params := map[string]any{"wid": workspaceID, "q": query}
+	params := map[string]any{"q": queryText}
 	if kind != "" {
 		kindFilter = "AND c.kind = $kind"
 		params["kind"] = kind
@@ -330,7 +312,7 @@ func (c *FalkorClient) SearchCodeBM25(_ context.Context, workspaceID, query, kin
 	if len(scopeComponentNames) > 0 {
 		scopeWith = `
 		WITH c, score
-		MATCH (comp:Code {workspace_id: $wid, kind: 'component'})
+		MATCH (comp:Code {kind: 'component'})
 		WHERE (c)-[:PART_OF]->(comp) AND comp.name IN $scopeNames`
 		params["scopeNames"] = scopeComponentNames
 	}
@@ -338,8 +320,7 @@ func (c *FalkorClient) SearchCodeBM25(_ context.Context, workspaceID, query, kin
 	q := fmt.Sprintf(`
 		CALL db.idx.fulltext.queryNodes('Code', $q)
 		YIELD node AS c, score
-		WHERE c.workspace_id = $wid
-		  AND c.kind <> 'file'
+		WHERE c.kind <> 'file'
 		  %s
 		%s
 		RETURN toString(id(c)) AS uid,
@@ -372,7 +353,7 @@ func (c *FalkorClient) SearchCodeBM25(_ context.Context, workspaceID, query, kin
 }
 
 // GetCallGraph traverses CALLS edges forward or reverse from a function.
-func (c *FalkorClient) GetCallGraph(_ context.Context, workspaceID, qualifiedName, direction string, depth int, maxResults int) (*CallGraph, error) {
+func (c *FalkorClient) GetCallGraph(_ context.Context, qualifiedName, direction string, depth int, maxResults int) (*CallGraph, error) {
 	if depth <= 0 || depth > 10 {
 		return nil, fmt.Errorf("GetCallGraph: depth must be 1-10, got %d", depth)
 	}
@@ -388,10 +369,9 @@ func (c *FalkorClient) GetCallGraph(_ context.Context, workspaceID, qualifiedNam
 	}
 
 	query := fmt.Sprintf(`
-		MATCH (root:Code {workspace_id: $wid, qualified_name: $qname})
+		MATCH (root:Code {qualified_name: $qname})
 		WHERE root.kind IN ['function', 'method']
 		OPTIONAL MATCH path = (root)%s(called:Code)
-		WHERE called.workspace_id = $wid
 		WITH root, called, path
 		UNWIND nodes(path) AS n
 		UNWIND relationships(path) AS r
@@ -420,7 +400,6 @@ func (c *FalkorClient) GetCallGraph(_ context.Context, workspaceID, qualifiedNam
 	`, relPattern, maxResults)
 
 	result, err := c.graph.Query(query, map[string]any{
-		"wid":   workspaceID,
 		"qname": qualifiedName,
 	}, nil)
 	if err != nil {
@@ -475,9 +454,9 @@ func (c *FalkorClient) GetCallGraph(_ context.Context, workspaceID, qualifiedNam
 }
 
 // GetComponentTree returns all components with their child symbols and dependencies.
-func (c *FalkorClient) GetComponentTree(_ context.Context, workspaceID string) ([]ComponentNode, error) {
+func (c *FalkorClient) GetComponentTree(_ context.Context) ([]ComponentNode, error) {
 	query := `
-		MATCH (comp:Code {workspace_id: $wid, kind: "component"})
+		MATCH (comp:Code {kind: "component"})
 		OPTIONAL MATCH (comp)<-[:PART_OF]-(sym:Code)
 		OPTIONAL MATCH (sym)-[:CALLS]->(down:Code)-[:PART_OF]->(downComp:Code)
 		WHERE downComp <> comp
@@ -494,7 +473,7 @@ func (c *FalkorClient) GetComponentTree(_ context.Context, workspaceID string) (
 		ORDER BY name
 	`
 
-	result, err := c.graph.Query(query, map[string]any{"wid": workspaceID}, nil)
+	result, err := c.graph.Query(query, nil, nil)
 	if err != nil {
 		return nil, fmt.Errorf("get component tree: %w", err)
 	}
@@ -519,14 +498,13 @@ func (c *FalkorClient) GetComponentTree(_ context.Context, workspaceID string) (
 }
 
 // UpdateComponentMeta updates a component's name, role, and description after LLM enrichment.
-func (c *FalkorClient) UpdateComponentMeta(_ context.Context, workspaceID, oldQName, newName, role, description string) error {
+func (c *FalkorClient) UpdateComponentMeta(_ context.Context, oldQName, newName, role, description string) error {
 	newQName := "component:" + newName
 	query := `
-		MATCH (c:Code {workspace_id: $wid, qualified_name: $old_qname, kind: "component"})
+		MATCH (c:Code {qualified_name: $old_qname, kind: "component"})
 		SET c.name = $name, c.role = $role, c.doc_comment = $desc, c.qualified_name = $new_qname
 	`
 	_, err := c.graph.Query(query, map[string]any{
-		"wid":       workspaceID,
 		"old_qname": oldQName,
 		"name":      newName,
 		"role":      role,
@@ -661,7 +639,6 @@ func (c *FalkorClient) upsertNodeChunk(nodes []CodeNode) ([]string, error) {
 	query := `
 		UNWIND $batch AS item
 		MERGE (c:Code {
-			workspace_id: item.wid,
 			file_path: item.path,
 			qualified_name: item.qname,
 			kind: item.kind
@@ -695,7 +672,6 @@ func (c *FalkorClient) upsertNodeChunk(nodes []CodeNode) ([]string, error) {
 	batch := make([]any, len(nodes))
 	for i, node := range nodes {
 		batch[i] = map[string]any{
-			"wid":       node.WorkspaceID,
 			"path":      node.FilePath,
 			"qname":     node.QualifiedName,
 			"kind":      node.Kind,

@@ -43,7 +43,7 @@ func TestExtractor_Rust(t *testing.T) {
 	extractor, err := NewExtractor(LangRust)
 	require.NoError(t, err)
 
-	er, err := extractor.Extract(result, "ws-rust-test")
+	er, err := extractor.Extract(result)
 	require.NoError(t, err)
 
 	fmt.Print("\n========== RUST EXTRACTOR OUTPUT ==========\n")
@@ -107,7 +107,7 @@ func TestExtractor_RustEmptyFile(t *testing.T) {
 	extractor, err := NewExtractor(LangRust)
 	require.NoError(t, err)
 
-	er, err := extractor.Extract(result, "ws-rust-empty")
+	er, err := extractor.Extract(result)
 	require.NoError(t, err)
 
 	assert.Empty(t, er.Symbols)
@@ -136,7 +136,7 @@ impl DB {
 	extractor, err := NewExtractor(LangRust)
 	require.NoError(t, err)
 
-	er, err := extractor.Extract(result, "ws-rust-multi")
+	er, err := extractor.Extract(result)
 	require.NoError(t, err)
 
 	fmt.Print("\n========== RUST MULTI-IMPL OUTPUT ==========\n")

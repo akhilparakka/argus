@@ -80,7 +80,7 @@ func TestExtractor_ExtractSimpleFile(t *testing.T) {
 	extractor := NewExtractorFromBytes([]byte(minimalQuery))
 
 	// ── RUN: Extract ────────────────────────────────────────────────
-	er, err := extractor.Extract(result, "test-workspace-123")
+	er, err := extractor.Extract(result)
 	require.NoError(t, err)
 
 	// ── OUT: Print what we extracted for human inspection ─────────────
@@ -143,7 +143,7 @@ func TestExtractor_EmptyFile(t *testing.T) {
 	require.NoError(t, err)
 
 	extractor := NewExtractorFromBytes([]byte(minimalQuery))
-	er, err := extractor.Extract(result, "ws-empty")
+	er, err := extractor.Extract(result)
 	require.NoError(t, err)
 
 	fmt.Print("\n========== EMPTY FILE OUTPUT ==========\n")
@@ -169,7 +169,7 @@ func Process(data []byte, opts map[string]any) (result string, err error) {
 	require.NoError(t, err)
 
 	extractor := NewExtractorFromBytes([]byte(minimalQuery))
-	er, err := extractor.Extract(result, "ws-sig")
+	er, err := extractor.Extract(result)
 	require.NoError(t, err)
 
 	require.Len(t, er.Symbols, 1)
@@ -201,7 +201,7 @@ func (d DB) String() string        { return "" }
 	require.NoError(t, err)
 
 	extractor := NewExtractorFromBytes([]byte(minimalQuery))
-	er, err := extractor.Extract(result, "ws-methods")
+	er, err := extractor.Extract(result)
 	require.NoError(t, err)
 
 	fmt.Print("\n========== MULTIPLE METHODS OUTPUT ==========\n")

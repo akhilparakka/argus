@@ -54,7 +54,7 @@ type ExtractResult struct {
 }
 
 // Extract runs the query against the parsed tree and builds nodes + edges.
-func (e *Extractor) Extract(result *ParseResult, workspaceID string) (*ExtractResult, error) {
+func (e *Extractor) Extract(result *ParseResult) (*ExtractResult, error) {
 	query, err := sitter.NewQuery(e.queryBytes, result.TsLang)
 	if err != nil {
 		return nil, fmt.Errorf("new query: %w", err)
@@ -105,7 +105,7 @@ func (e *Extractor) Extract(result *ParseResult, workspaceID string) (*ExtractRe
 		}
 
 		// Try symbol extraction
-		node := e.capturedToNode(captures, result.Src, workspaceID, "", lang)
+		node := e.capturedToNode(captures, result.Src, "", lang)
 		if node != nil {
 			if node.Kind == "method" {
 				methodLines[lineKey{node.StartLine, node.EndLine}] = true
@@ -126,16 +126,16 @@ func (e *Extractor) Extract(result *ParseResult, workspaceID string) (*ExtractRe
 }
 
 // capturedToNode converts a captures map into a CodeNode if it matches a symbol pattern.
-func (e *Extractor) capturedToNode(captures map[string]*sitter.Node, src []byte, workspaceID, filePath, lang string) *CodeNode {
+func (e *Extractor) capturedToNode(captures map[string]*sitter.Node, src []byte, filePath, lang string) *CodeNode {
 	switch {
 	case captures["function"] != nil:
-		return extractFunction(captures, src, workspaceID, filePath, lang)
+		return extractFunction(captures, src, filePath, lang)
 	case captures["method"] != nil:
-		return extractMethod(captures, src, workspaceID, filePath, lang)
+		return extractMethod(captures, src, filePath, lang)
 	case captures["struct"] != nil:
-		return extractStruct(captures, src, workspaceID, filePath, lang)
+		return extractStruct(captures, src, filePath, lang)
 	case captures["interface"] != nil:
-		return extractInterface(captures, src, workspaceID, filePath, lang)
+		return extractInterface(captures, src, filePath, lang)
 	}
 	return nil
 }
@@ -171,7 +171,7 @@ func capturedToCall(captures map[string]*sitter.Node, src []byte) *CallSite {
 	return nil
 }
 
-func extractFunction(captures map[string]*sitter.Node, src []byte, workspaceID, filePath, lang string) *CodeNode {
+func extractFunction(captures map[string]*sitter.Node, src []byte, filePath, lang string) *CodeNode {
 	nameNode := captures["name"]
 	funcNode := captures["function"]
 	paramsNode := captures["params"]
@@ -190,12 +190,11 @@ func extractFunction(captures map[string]*sitter.Node, src []byte, workspaceID, 
 		Signature:     sig,
 		Language:      lang,
 		IsExported:    isExportedForLang(name, lang),
-		WorkspaceID:   workspaceID,
 		DocComment:    extractDocComment(funcNode, src),
 	}
 }
 
-func extractMethod(captures map[string]*sitter.Node, src []byte, workspaceID, filePath, lang string) *CodeNode {
+func extractMethod(captures map[string]*sitter.Node, src []byte, filePath, lang string) *CodeNode {
 	nameNode := captures["name"]
 	methodNode := captures["method"]
 	paramsNode := captures["params"]
@@ -222,7 +221,6 @@ func extractMethod(captures map[string]*sitter.Node, src []byte, workspaceID, fi
 		Receiver:      receiver,
 		Language:      lang,
 		IsExported:    isExportedForLang(name, lang),
-		WorkspaceID:   workspaceID,
 		DocComment:    extractDocComment(methodNode, src),
 	}
 }
@@ -250,7 +248,7 @@ func extractReceiverType(raw string, lang string) string {
 	}
 }
 
-func extractStruct(captures map[string]*sitter.Node, src []byte, workspaceID, filePath, lang string) *CodeNode {
+func extractStruct(captures map[string]*sitter.Node, src []byte, filePath, lang string) *CodeNode {
 	nameNode := captures["name"]
 	structNode := captures["struct"]
 
@@ -270,12 +268,11 @@ func extractStruct(captures map[string]*sitter.Node, src []byte, workspaceID, fi
 		EndLine:       int(structNode.EndPoint().Row) + 1,
 		Language:      lang,
 		IsExported:    isExportedForLang(name, lang),
-		WorkspaceID:   workspaceID,
 		DocComment:    extractDocComment(structNode, src),
 	}
 }
 
-func extractInterface(captures map[string]*sitter.Node, src []byte, workspaceID, filePath, lang string) *CodeNode {
+func extractInterface(captures map[string]*sitter.Node, src []byte, filePath, lang string) *CodeNode {
 	nameNode := captures["name"]
 	ifaceNode := captures["interface"]
 
@@ -295,7 +292,6 @@ func extractInterface(captures map[string]*sitter.Node, src []byte, workspaceID,
 		EndLine:       int(ifaceNode.EndPoint().Row) + 1,
 		Language:      lang,
 		IsExported:    isExportedForLang(name, lang),
-		WorkspaceID:   workspaceID,
 		DocComment:    extractDocComment(ifaceNode, src),
 	}
 }

@@ -56,7 +56,6 @@ func main() {
 	// Launch TUI — services are constants, only LLM + codebase are user config
 	tuiCfg := ui.TUIConfig{
 		CodebasePath: cfg.CodebasePath,
-		WorkspaceID:  DefaultWorkspaceID,
 		LLMBaseURL:   cfg.LLMBaseURL,
 		LLMModel:     cfg.LLMModel,
 		LLMAPIKey:    cfg.LLMAPIKey,

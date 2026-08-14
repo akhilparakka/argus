@@ -13,7 +13,6 @@ const (
 	DefaultGraphName    = "argus"
 	DefaultTEIURL       = "http://localhost:8085"
 	DefaultRerankURL    = "http://localhost:8086"
-	DefaultWorkspaceID  = "default"
 )
 
 // Config holds user-specific settings persisted to disk.

@@ -53,7 +53,6 @@ type TUIModel struct {
 // TUIConfig holds the values the TUI needs from the CLI config.
 type TUIConfig struct {
 	CodebasePath string
-	WorkspaceID  string
 	LLMBaseURL   string
 	LLMModel     string
 	LLMAPIKey    string
@@ -81,7 +80,7 @@ func NewTUIModel(cfg TUIConfig, client *argus.FalkorClient, embedder argus.Embed
 		embedder:  embedder,
 		focusChat: true,
 		spinner:   sp,
-		chat:      NewChatModel(chatEngine, cfg.WorkspaceID),
+		chat:      NewChatModel(chatEngine),
 		components: NewComponentsModel(),
 	}
 }
@@ -107,8 +106,7 @@ func (m TUIModel) startIndexing() tea.Cmd {
 			return indexDoneMsg{result: nil, err: err}
 		}
 		result, err := indexer.Index(context.Background(), argus.IndexRequest{
-			Path:        cfg.CodebasePath,
-			WorkspaceID: cfg.WorkspaceID,
+			Path: cfg.CodebasePath,
 		})
 		return indexDoneMsg{result: result, err: err}
 	}
@@ -116,11 +114,10 @@ func (m TUIModel) startIndexing() tea.Cmd {
 
 func (m TUIModel) loadComponents() tea.Cmd {
 	client := m.client
-	ws := m.config.WorkspaceID
 	return func() tea.Msg {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
-		comps, err := client.GetComponentTree(ctx, ws)
+		comps, err := client.GetComponentTree(ctx)
 		return componentsDoneMsg{components: comps, err: err}
 	}
 }

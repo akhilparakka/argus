@@ -44,7 +44,7 @@ func TestCallExtraction_Go(t *testing.T) {
 	extractor, err := NewExtractor(LangGo)
 	require.NoError(t, err)
 
-	er, err := extractor.Extract(result, "ws-calls")
+	er, err := extractor.Extract(result)
 	require.NoError(t, err)
 
 	fmt.Print("\n========== GO CALL EXTRACTION ==========\n")
@@ -97,7 +97,7 @@ func TestCallExtraction_GoCallerContainment(t *testing.T) {
 	extractor, err := NewExtractor(LangGo)
 	require.NoError(t, err)
 
-	er, err := extractor.Extract(result, "ws-containment")
+	er, err := extractor.Extract(result)
 	require.NoError(t, err)
 
 	// Find the caller for each call by matching line ranges
@@ -156,7 +156,7 @@ func TestCallExtraction_Rust(t *testing.T) {
 	extractor, err := NewExtractor(LangRust)
 	require.NoError(t, err)
 
-	er, err := extractor.Extract(result, "ws-rust-calls")
+	er, err := extractor.Extract(result)
 	require.NoError(t, err)
 
 	fmt.Print("\n========== RUST CALL EXTRACTION ==========\n")
@@ -204,7 +204,7 @@ func TestCallExtraction_JavaScript(t *testing.T) {
 	extractor, err := NewExtractor(LangJavaScript)
 	require.NoError(t, err)
 
-	er, err := extractor.Extract(result, "ws-js-calls")
+	er, err := extractor.Extract(result)
 	require.NoError(t, err)
 
 	fmt.Print("\n========== JS CALL EXTRACTION ==========\n")
@@ -246,7 +246,7 @@ func TestCallExtraction_EmptyFile(t *testing.T) {
 	extractor, err := NewExtractor(LangGo)
 	require.NoError(t, err)
 
-	er, err := extractor.Extract(result, "ws-empty-calls")
+	er, err := extractor.Extract(result)
 	require.NoError(t, err)
 
 	assert.Empty(t, er.Calls)

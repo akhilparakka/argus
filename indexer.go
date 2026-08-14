@@ -122,7 +122,7 @@ type fileEntry struct {
 func (idx *Indexer) Index(ctx context.Context, req IndexRequest) (*IndexResult, error) {
 	start := time.Now()
 	result := &IndexResult{}
-	idx.logger.Info("indexing started", "path", req.Path, "workspace", req.WorkspaceID)
+	idx.logger.Info("indexing started", "path", req.Path)
 
 	// 1. Discover language roots (module paths)
 	roots := idx.discoverRoots(req.Path)
@@ -142,7 +142,7 @@ func (idx *Indexer) Index(ctx context.Context, req IndexRequest) (*IndexResult, 
 	}
 
 	// 3. Hash check (incremental indexing)
-	existingHashes, err := idx.client.GetFileHashes(ctx, req.WorkspaceID)
+	existingHashes, err := idx.client.GetFileHashes(ctx)
 	if err != nil {
 		idx.logger.Warn("could not get file hashes, doing full reindex", "error", err)
 		existingHashes = make(map[string]string)
@@ -170,7 +170,7 @@ func (idx *Indexer) Index(ctx context.Context, req IndexRequest) (*IndexResult, 
 	for relPath := range existingHashes {
 		if _, exists := currentHashes[relPath]; !exists {
 			// File was deleted
-			if err := idx.client.DeleteCodeByFile(ctx, req.WorkspaceID, relPath); err != nil {
+			if err := idx.client.DeleteCodeByFile(ctx, relPath); err != nil {
 				result.Errors = append(result.Errors, fmt.Errorf("delete stale %s: %w", relPath, err))
 			}
 		}
@@ -178,7 +178,7 @@ func (idx *Indexer) Index(ctx context.Context, req IndexRequest) (*IndexResult, 
 	for _, f := range changedFiles {
 		relPath, _ := filepath.Rel(req.Path, f.Path)
 		relPath = filepath.ToSlash(relPath)
-		if err := idx.client.DeleteCodeByFile(ctx, req.WorkspaceID, relPath); err != nil {
+		if err := idx.client.DeleteCodeByFile(ctx, relPath); err != nil {
 			result.Errors = append(result.Errors, fmt.Errorf("delete changed %s: %w", relPath, err))
 		}
 	}
@@ -255,7 +255,7 @@ func (idx *Indexer) Index(ctx context.Context, req IndexRequest) (*IndexResult, 
 					continue
 				}
 
-				er, err := extractors[lang].Extract(parseResult, req.WorkspaceID)
+				er, err := extractors[lang].Extract(parseResult)
 				if err != nil {
 					mu.Lock()
 					result.Errors = append(result.Errors, fmt.Errorf("extract %s: %w", f.Path, err))
@@ -349,7 +349,6 @@ func (idx *Indexer) Index(ctx context.Context, req IndexRequest) (*IndexResult, 
 			Kind:          "file",
 			FilePath:      ef.relPath,
 			Language:      string(ef.plugin.Name),
-			WorkspaceID:   req.WorkspaceID,
 			FileHash:      ef.hash,
 			IndexedAt:     now,
 		})
@@ -437,7 +436,6 @@ func (idx *Indexer) Index(ctx context.Context, req IndexRequest) (*IndexResult, 
 	if len(components) > 0 {
 		compNodes := make([]CodeNode, len(components))
 		for i := range components {
-			components[i].WorkspaceID = req.WorkspaceID
 			components[i].IndexedAt = now
 			compNodes[i] = components[i]
 		}
@@ -502,7 +500,7 @@ func (idx *Indexer) Index(ctx context.Context, req IndexRequest) (*IndexResult, 
 		} else {
 			for _, comp := range components {
 				if e, ok := enrichments[comp.FilePath]; ok {
-					if err := idx.client.UpdateComponentMeta(ctx, req.WorkspaceID, comp.QualifiedName, e.Name, e.Role, e.Description); err != nil {
+					if err := idx.client.UpdateComponentMeta(ctx, comp.QualifiedName, e.Name, e.Role, e.Description); err != nil {
 						idx.logger.Warn("update component meta failed", "component", comp.Name, "error", err)
 					}
 				}

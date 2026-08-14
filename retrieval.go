@@ -71,17 +71,15 @@ func NewCodeContextBuilder(client *FalkorClient, embedder Embedder, rerankURL, r
 
 // CodeContext is the result of a code retrieval pipeline.
 type CodeContext struct {
-	Nodes       []CodeNode
-	Query       string
-	WorkspaceID string
-	Content     string // formatted context string for LLM consumption
+	Nodes   []CodeNode
+	Query   string
+	Content string // formatted context string for LLM consumption
 }
 
 // CodeContextBuilderParams holds the user query and workspace information.
 type CodeContextBuilderParams struct {
-	Query       string
-	WorkspaceID string
-	Scope       *ComponentScope // nil = unscoped (search all symbols)
+	Query string
+	Scope *ComponentScope // nil = unscoped (search all symbols)
 }
 
 // Build runs the code retrieval pipeline.
@@ -102,7 +100,7 @@ func (b *CodeContextBuilder) Build(ctx context.Context, params CodeContextBuilde
 	var components []ComponentNode
 	{
 		var err error
-		components, err = b.client.GetComponentTree(ctx, params.WorkspaceID)
+		components, err = b.client.GetComponentTree(ctx)
 		if err != nil {
 			// Silently continue without component context.
 		}
@@ -118,7 +116,7 @@ func (b *CodeContextBuilder) Build(ctx context.Context, params CodeContextBuilde
 	eg, egctx := errgroup.WithContext(ctx)
 	eg.Go(func() error {
 		var err error
-		semanticNodes, err = b.client.SearchCodeSemantic(egctx, params.WorkspaceID, toFloat64Slice(embeddedQuery[0]), "", scopeNames, defaultSemanticSearchLimit)
+		semanticNodes, err = b.client.SearchCodeSemantic(egctx, toFloat64Slice(embeddedQuery[0]), "", scopeNames, defaultSemanticSearchLimit)
 		if err != nil {
 			// Silently continue with empty semantic results.
 		}
@@ -128,7 +126,7 @@ func (b *CodeContextBuilder) Build(ctx context.Context, params CodeContextBuilde
 	eg.Go(func() error {
 		var err error
 		bm25Query := toBM25Query(params.Query)
-		bm25Nodes, err = b.client.SearchCodeBM25(egctx, params.WorkspaceID, bm25Query, "", scopeNames, defaultBM25SearchLimit)
+		bm25Nodes, err = b.client.SearchCodeBM25(egctx, bm25Query, "", scopeNames, defaultBM25SearchLimit)
 		if err != nil {
 			// Silently continue with empty BM25 results.
 		}
@@ -147,7 +145,7 @@ func (b *CodeContextBuilder) Build(ctx context.Context, params CodeContextBuilde
 		if i >= defaultCallGraphTopHits {
 			break
 		}
-		cg, err := b.client.GetCallGraph(ctx, params.WorkspaceID, hit.QualifiedName, "forward", defaultCallGraphExpansionDepth, 0)
+		cg, err := b.client.GetCallGraph(ctx, hit.QualifiedName, "forward", defaultCallGraphExpansionDepth, 0)
 		if err != nil {
 			continue
 		}
@@ -222,10 +220,9 @@ func (b *CodeContextBuilder) Build(ctx context.Context, params CodeContextBuilde
 
 	// 8. Format into LLM-ready context.
 	codeCtx := CodeContext{
-		Nodes:       fused,
-		Query:       params.Query,
-		WorkspaceID: params.WorkspaceID,
-		Content:     contextContent,
+		Nodes:   fused,
+		Query:   params.Query,
+		Content: contextContent,
 	}
 
 	return codeCtx, nil

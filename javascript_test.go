@@ -42,7 +42,7 @@ func TestExtractor_JavaScript(t *testing.T) {
 	extractor, err := NewExtractor(LangJavaScript)
 	require.NoError(t, err)
 
-	er, err := extractor.Extract(result, "ws-js-test")
+	er, err := extractor.Extract(result)
 	require.NoError(t, err)
 
 	fmt.Print("\n========== JAVASCRIPT EXTRACTOR OUTPUT ==========\n")
@@ -98,7 +98,7 @@ func TestExtractor_JavaScriptEmptyFile(t *testing.T) {
 	extractor, err := NewExtractor(LangJavaScript)
 	require.NoError(t, err)
 
-	er, err := extractor.Extract(result, "ws-js-empty")
+	er, err := extractor.Extract(result)
 	require.NoError(t, err)
 
 	assert.Empty(t, er.Symbols)
@@ -121,7 +121,7 @@ const multiply = (x, y) => x * y;
 	extractor, err := NewExtractor(LangJavaScript)
 	require.NoError(t, err)
 
-	er, err := extractor.Extract(result, "ws-js-arrow")
+	er, err := extractor.Extract(result)
 	require.NoError(t, err)
 
 	fmt.Print("\n========== JS ARROW FUNCTIONS OUTPUT ==========\n")

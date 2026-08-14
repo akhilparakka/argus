@@ -120,8 +120,7 @@ func TestIndexer_WalkAndFilter(t *testing.T) {
 
 	idx := &Indexer{workers: 4, logger: nopLogger()}
 	req := IndexRequest{
-		Path:        tmp,
-		WorkspaceID: "ws-walk-test",
+		Path: tmp,
 	}
 
 	entries, err := idx.walkDirectory(req)
@@ -163,9 +162,8 @@ func TestIndexer_WalkWithLanguageFilter(t *testing.T) {
 
 	idx := &Indexer{workers: 4, logger: nopLogger()}
 	req := IndexRequest{
-		Path:        tmp,
-		WorkspaceID: "ws-lang-filter",
-		Languages:   []string{"go"},
+		Path:      tmp,
+		Languages: []string{"go"},
 	}
 
 	entries, err := idx.walkDirectory(req)
@@ -189,9 +187,8 @@ func TestIndexer_WalkWithCustomIgnore(t *testing.T) {
 
 	idx := &Indexer{workers: 4, logger: nopLogger()}
 	req := IndexRequest{
-		Path:        tmp,
-		WorkspaceID: "ws-ignore-test",
-		Ignore:      []string{"generated"},
+		Path:   tmp,
+		Ignore: []string{"generated"},
 	}
 
 	entries, err := idx.walkDirectory(req)
@@ -439,7 +436,7 @@ type User struct {
 	extractor, err := NewExtractor(LangGo)
 	require.NoError(t, err)
 
-	er, err := extractor.Extract(result, "ws-syntax-error")
+	er, err := extractor.Extract(result)
 	require.NoError(t, err, "extraction should not fail on syntax errors")
 
 	// Should extract at least the valid function and struct
@@ -478,7 +475,7 @@ pub struct Config {
 	extractor, err := NewExtractor(LangRust)
 	require.NoError(t, err)
 
-	er, err := extractor.Extract(result, "ws-rust-syntax-error")
+	er, err := extractor.Extract(result)
 	require.NoError(t, err, "extraction should not fail on syntax errors")
 
 	assert.GreaterOrEqual(t, len(er.Symbols), 1, "should extract at least partial symbols")
@@ -654,8 +651,7 @@ func TestWalkDirectoryGit(t *testing.T) {
 
 	idx := &Indexer{workers: 4, logger: nopLogger()}
 	req := IndexRequest{
-		Path:        tmp,
-		WorkspaceID: "ws-git-test",
+		Path: tmp,
 	}
 
 	entries, err := idx.walkDirectory(req)

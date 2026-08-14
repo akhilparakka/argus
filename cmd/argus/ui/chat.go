@@ -155,7 +155,6 @@ type ChatModel struct {
 	loading    bool
 	spinner    spinner.Model
 	engine     *ChatEngine
-	workspace  string
 	width      int
 	height     int
 	ready      bool
@@ -171,8 +170,8 @@ type ChatModel struct {
 	glamourRenderer *glamour.TermRenderer
 }
 
-// NewChatModel creates a new chat pane with the given engine and workspace.
-func NewChatModel(engine *ChatEngine, workspace string) ChatModel {
+// NewChatModel creates a new chat pane with the given engine.
+func NewChatModel(engine *ChatEngine) ChatModel {
 	ti := textinput.New()
 	ti.Placeholder = "Ask about the codebase..."
 	ti.Focus()
@@ -189,11 +188,10 @@ func NewChatModel(engine *ChatEngine, workspace string) ChatModel {
 	sp.Style = lipgloss.NewStyle().Foreground(cAccent)
 
 	return ChatModel{
-		input:     ti,
-		spinner:   sp,
-		engine:    engine,
-		workspace: workspace,
-		expanded:  make(map[int]bool),
+		input:    ti,
+		spinner:  sp,
+		engine:   engine,
+		expanded: make(map[int]bool),
 	}
 }
 
@@ -448,12 +446,11 @@ func (m ChatModel) Update(msg tea.Msg) (ChatModel, tea.Cmd) {
 
 func (m *ChatModel) executeQuery(query string) tea.Cmd {
 	engine := m.engine
-	ws := m.workspace
 	scope := m.scope
 	return func() tea.Msg {
 		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 		defer cancel()
-		result, err := engine.Ask(ctx, query, ws, scope)
+		result, err := engine.Ask(ctx, query, scope)
 		return chatResultMsg{result: result, err: err}
 	}
 }
