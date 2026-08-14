@@ -11,6 +11,11 @@ import (
 	argus "github.com/akhilparakka/argus"
 )
 
+// componentSelectedMsg is sent when a component is selected (Enter or click).
+type componentSelectedMsg struct {
+	component argus.ComponentNode
+}
+
 // ComponentsModel is the right-side pane showing detected components.
 type ComponentsModel struct {
 	components []argus.ComponentNode
@@ -63,6 +68,28 @@ func (m ComponentsModel) Update(msg tea.Msg) (ComponentsModel, tea.Cmd) {
 				m.cursor++
 				m.ensureCursorVisible()
 				m.rebuildContent()
+			}
+		case "enter":
+			if m.cursor >= 0 && m.cursor < len(m.components) {
+				return m, func() tea.Msg {
+					return componentSelectedMsg{component: m.components[m.cursor]}
+				}
+			}
+		}
+	case tea.MouseClickMsg:
+		if msg.Button == tea.MouseLeft {
+			// Determine which component was clicked based on Y position
+			// Header is 2 lines, each component is 3 lines
+			clickY := msg.Y - 1 + m.viewport.YOffset() // account for header
+			if clickY >= 2 {
+				compIndex := (clickY - 2) / 3
+				if compIndex >= 0 && compIndex < len(m.components) {
+					m.cursor = compIndex
+					m.rebuildContent()
+					return m, func() tea.Msg {
+						return componentSelectedMsg{component: m.components[compIndex]}
+					}
+				}
 			}
 		}
 	}

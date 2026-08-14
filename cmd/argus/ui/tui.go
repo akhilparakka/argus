@@ -191,6 +191,13 @@ func (m TUIModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 
+	case componentSelectedMsg:
+		m.chat.SetScope(&msg.component)
+		m.showComponents = false
+		m.focusChat = true
+		m.layout()
+		return m, nil
+
 	case spinner.TickMsg:
 		if m.state == stateIndexing {
 			var cmd tea.Cmd
@@ -347,6 +354,9 @@ func (m TUIModel) mainView() string {
 	helpText := "Tab: comps | Ctrl+Y: copy | Ctrl+C: quit"
 	if m.showComponents {
 		helpText = "Esc: chat | Tab: hide | Ctrl+Y: copy | Ctrl+C: quit"
+	}
+	if m.chat.scopeComp != nil {
+		helpText = "Tab: comps | Esc: global | Ctrl+Y: copy | Ctrl+C: quit"
 	}
 
 	// Status left, help right

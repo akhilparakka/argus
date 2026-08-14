@@ -121,13 +121,19 @@ type CodeChatResult struct {
 
 // Ask runs the code retrieval pipeline and optionally calls the LLM to synthesize an answer.
 // If no LLM is configured, it returns the raw formatted context as the answer.
-func (e *Engine) Ask(ctx context.Context, query string, workspaceID string) (CodeChatResult, error) {
+// An optional ComponentScope restricts retrieval to symbols belonging to the named component.
+func (e *Engine) Ask(ctx context.Context, query string, workspaceID string, scope ...*ComponentScope) (CodeChatResult, error) {
 	builder := NewCodeContextBuilder(e.Client, e.Embedder, e.Config.RerankURL, e.Config.RerankToken)
 
-	ctxResult, err := builder.Build(ctx, CodeContextBuilderParams{
+	params := CodeContextBuilderParams{
 		Query:       query,
 		WorkspaceID: workspaceID,
-	})
+	}
+	if len(scope) > 0 && scope[0] != nil {
+		params.Scope = scope[0]
+	}
+
+	ctxResult, err := builder.Build(ctx, params)
 	if err != nil {
 		return CodeChatResult{}, fmt.Errorf("retrieval: %w", err)
 	}

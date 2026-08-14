@@ -248,7 +248,7 @@ func (c *FalkorClient) GetFileHashes(_ context.Context, workspaceID string) (map
 }
 
 // SearchCodeSemantic performs vector similarity search over :Code nodes.
-func (c *FalkorClient) SearchCodeSemantic(_ context.Context, workspaceID string, embedding []float64, kind string, limit int) ([]CodeNode, error) {
+func (c *FalkorClient) SearchCodeSemantic(_ context.Context, workspaceID string, embedding []float64, kind string, scopeComponentNames []string, limit int) ([]CodeNode, error) {
 	if limit <= 0 {
 		return nil, fmt.Errorf("SearchCodeSemantic: limit must be > 0, got %d", limit)
 	}
@@ -264,12 +264,25 @@ func (c *FalkorClient) SearchCodeSemantic(_ context.Context, workspaceID string,
 		params["kind"] = kind
 	}
 
+	// Add component scope filter if specified
+	scopeWith := ""
+	if len(scopeComponentNames) > 0 {
+		// Use WITH + MATCH pattern for RedisGraph compatibility
+		// EXISTS { MATCH ... } is Neo4j-specific and not supported
+		scopeWith = `
+		WITH c, score
+		MATCH (comp:Code {workspace_id: $wid, kind: 'component'})
+		WHERE (c)-[:PART_OF]->(comp) AND comp.name IN $scopeNames`
+		params["scopeNames"] = scopeComponentNames
+	}
+
 	query := fmt.Sprintf(`
 		CALL db.idx.vector.queryNodes('Code', 'code_embedding', %d, %s)
 		YIELD node AS c, score
 		WHERE c.workspace_id = $wid
 		  AND c.kind <> 'file'
 		  %s
+		%s
 		RETURN toString(id(c)) AS uid,
 		       c.name AS name,
 		       c.qualified_name AS qualified_name,
@@ -281,7 +294,7 @@ func (c *FalkorClient) SearchCodeSemantic(_ context.Context, workspaceID string,
 		       c.doc_comment AS doc_comment,
 		       score
 		LIMIT %d
-	`, limit, vecLiteral, kindFilter, limit)
+	`, limit, vecLiteral, kindFilter, scopeWith, limit)
 
 	result, err := c.graph.Query(query, params, nil)
 	if err != nil {
@@ -300,7 +313,7 @@ func (c *FalkorClient) SearchCodeSemantic(_ context.Context, workspaceID string,
 }
 
 // SearchCodeBM25 performs full-text search over :Code node names.
-func (c *FalkorClient) SearchCodeBM25(_ context.Context, workspaceID, query, kind string, limit int) ([]CodeNode, error) {
+func (c *FalkorClient) SearchCodeBM25(_ context.Context, workspaceID, query, kind string, scopeComponentNames []string, limit int) ([]CodeNode, error) {
 	if limit <= 0 {
 		return nil, fmt.Errorf("SearchCodeBM25: limit must be > 0, got %d", limit)
 	}
@@ -312,12 +325,23 @@ func (c *FalkorClient) SearchCodeBM25(_ context.Context, workspaceID, query, kin
 		params["kind"] = kind
 	}
 
+	// Add component scope filter if specified
+	scopeWith := ""
+	if len(scopeComponentNames) > 0 {
+		scopeWith = `
+		WITH c, score
+		MATCH (comp:Code {workspace_id: $wid, kind: 'component'})
+		WHERE (c)-[:PART_OF]->(comp) AND comp.name IN $scopeNames`
+		params["scopeNames"] = scopeComponentNames
+	}
+
 	q := fmt.Sprintf(`
 		CALL db.idx.fulltext.queryNodes('Code', $q)
 		YIELD node AS c, score
 		WHERE c.workspace_id = $wid
 		  AND c.kind <> 'file'
 		  %s
+		%s
 		RETURN toString(id(c)) AS uid,
 		       c.name AS name,
 		       c.qualified_name AS qualified_name,
@@ -329,7 +353,7 @@ func (c *FalkorClient) SearchCodeBM25(_ context.Context, workspaceID, query, kin
 		       c.doc_comment AS doc_comment,
 		       score AS bm25_score
 		LIMIT %d
-	`, kindFilter, limit)
+	`, kindFilter, scopeWith, limit)
 
 	result, err := c.graph.Query(q, params, nil)
 	if err != nil {

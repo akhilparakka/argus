@@ -65,6 +65,16 @@ type ComponentNode struct {
 	Upstream    []string `json:"upstream"`
 }
 
+// ComponentScope restricts retrieval to symbols belonging to a specific component.
+// When passed to Engine.Ask, the retrieval pipeline filters semantic and BM25
+// results to only include symbols with PART_OF edges to the named component
+// (and optionally its direct dependencies).
+type ComponentScope struct {
+	Name        string // component name to focus on
+	IncludeDeps bool   // also search symbols from dependency components
+	MaxDeps     int    // cap on dependency components (0 = no cap)
+}
+
 // ComponentEnrichment holds the LLM-generated metadata for a component.
 type ComponentEnrichment struct {
 	Dir         string `json:"dir"`

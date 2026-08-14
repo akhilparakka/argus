@@ -81,6 +81,7 @@ type CodeContext struct {
 type CodeContextBuilderParams struct {
 	Query       string
 	WorkspaceID string
+	Scope       *ComponentScope // nil = unscoped (search all symbols)
 }
 
 // Build runs the code retrieval pipeline.
@@ -97,12 +98,27 @@ func (b *CodeContextBuilder) Build(ctx context.Context, params CodeContextBuilde
 
 	// 2. Concurrent semantic + BM25 + component tree fetch.
 	// Failures in any search are logged but not fatal — we still fuse what we have.
-	var semanticNodes, bm25Nodes []CodeNode
+	// Component tree is always fetched first (needed to resolve scope).
 	var components []ComponentNode
+	{
+		var err error
+		components, err = b.client.GetComponentTree(ctx, params.WorkspaceID)
+		if err != nil {
+			// Silently continue without component context.
+		}
+	}
+
+	// Resolve component scope to a list of component names for search filtering.
+	var scopeNames []string
+	if params.Scope != nil {
+		scopeNames = resolveComponentScope(params.Scope, components)
+	}
+
+	var semanticNodes, bm25Nodes []CodeNode
 	eg, egctx := errgroup.WithContext(ctx)
 	eg.Go(func() error {
 		var err error
-		semanticNodes, err = b.client.SearchCodeSemantic(egctx, params.WorkspaceID, toFloat64Slice(embeddedQuery[0]), "", defaultSemanticSearchLimit)
+		semanticNodes, err = b.client.SearchCodeSemantic(egctx, params.WorkspaceID, toFloat64Slice(embeddedQuery[0]), "", scopeNames, defaultSemanticSearchLimit)
 		if err != nil {
 			// Silently continue with empty semantic results.
 		}
@@ -112,18 +128,9 @@ func (b *CodeContextBuilder) Build(ctx context.Context, params CodeContextBuilde
 	eg.Go(func() error {
 		var err error
 		bm25Query := toBM25Query(params.Query)
-		bm25Nodes, err = b.client.SearchCodeBM25(egctx, params.WorkspaceID, bm25Query, "", defaultBM25SearchLimit)
+		bm25Nodes, err = b.client.SearchCodeBM25(egctx, params.WorkspaceID, bm25Query, "", scopeNames, defaultBM25SearchLimit)
 		if err != nil {
 			// Silently continue with empty BM25 results.
-		}
-		return nil
-	})
-
-	eg.Go(func() error {
-		var err error
-		components, err = b.client.GetComponentTree(egctx, params.WorkspaceID)
-		if err != nil {
-			// Silently continue without component context.
 		}
 		return nil
 	})
@@ -194,16 +201,31 @@ func (b *CodeContextBuilder) Build(ctx context.Context, params CodeContextBuilde
 		}
 	}
 
-	// 7. Build project summary and filter components to only those that matched.
-	summary := buildProjectSummary(components)
-	matchedComponents := filterComponentsByResults(resultCompNodes, components)
+	// 7. Build context — scoped or unscoped.
+	var contextContent string
+	if params.Scope != nil {
+		// Scoped: show focused component summary + dep components instead of project summary.
+		focusComp, depComps := findScopeComponents(params.Scope, components)
+		summary := buildScopedComponentSummary(focusComp, depComps)
+		scopedComps := make([]ComponentNode, 0, 1+len(depComps))
+		if focusComp != nil {
+			scopedComps = append(scopedComps, *focusComp)
+		}
+		scopedComps = append(scopedComps, depComps...)
+		contextContent = buildCodeContext(symbolNodes, scopedComps, summary, params.Query)
+	} else {
+		// Unscoped: project summary + matched components.
+		summary := buildProjectSummary(components)
+		matchedComponents := filterComponentsByResults(resultCompNodes, components)
+		contextContent = buildCodeContext(symbolNodes, matchedComponents, summary, params.Query)
+	}
 
 	// 8. Format into LLM-ready context.
 	codeCtx := CodeContext{
 		Nodes:       fused,
 		Query:       params.Query,
 		WorkspaceID: params.WorkspaceID,
-		Content:     buildCodeContext(symbolNodes, matchedComponents, summary, params.Query),
+		Content:     contextContent,
 	}
 
 	return codeCtx, nil
@@ -469,6 +491,98 @@ func buildCodeContext(nodes []CodeNode, components []ComponentNode, summary stri
 		}
 	}
 
+	return b.String()
+}
+
+// resolveComponentScope returns the list of component names to filter by.
+// It includes the focus component and optionally its downstream dependencies.
+func resolveComponentScope(scope *ComponentScope, components []ComponentNode) []string {
+	if scope == nil || scope.Name == "" {
+		return nil
+	}
+
+	names := []string{scope.Name}
+
+	if scope.IncludeDeps {
+		// Find the focus component and collect its downstream dependencies.
+		for _, c := range components {
+			if c.Name == scope.Name {
+				deps := c.Downstream
+				if scope.MaxDeps > 0 && len(deps) > scope.MaxDeps {
+					deps = deps[:scope.MaxDeps]
+				}
+				names = append(names, deps...)
+				break
+			}
+		}
+	}
+
+	return names
+}
+
+// findScopeComponents returns the focus component and its dependency components.
+func findScopeComponents(scope *ComponentScope, components []ComponentNode) (*ComponentNode, []ComponentNode) {
+	if scope == nil || scope.Name == "" {
+		return nil, nil
+	}
+
+	var focus *ComponentNode
+	compByName := make(map[string]*ComponentNode, len(components))
+	for i := range components {
+		compByName[components[i].Name] = &components[i]
+		if components[i].Name == scope.Name {
+			focus = &components[i]
+		}
+	}
+
+	if focus == nil {
+		return nil, nil
+	}
+
+	var deps []ComponentNode
+	if scope.IncludeDeps {
+		downstream := focus.Downstream
+		if scope.MaxDeps > 0 && len(downstream) > scope.MaxDeps {
+			downstream = downstream[:scope.MaxDeps]
+		}
+		for _, name := range downstream {
+			if dep, ok := compByName[name]; ok {
+				deps = append(deps, *dep)
+			}
+		}
+	}
+
+	return focus, deps
+}
+
+// buildScopedComponentSummary generates a focused summary for a scoped query.
+func buildScopedComponentSummary(focus *ComponentNode, deps []ComponentNode) string {
+	if focus == nil {
+		return ""
+	}
+
+	var b strings.Builder
+	fmt.Fprintf(&b, "COMPONENT: %s", focus.Name)
+	if focus.Role != "" {
+		fmt.Fprintf(&b, " [%s]", focus.Role)
+	}
+	if focus.Description != "" {
+		fmt.Fprintf(&b, " — %s", focus.Description)
+	}
+	fmt.Fprintf(&b, " | %d symbols", focus.FileCount)
+	if len(focus.Downstream) > 0 {
+		fmt.Fprintf(&b, " | depends on: %s", strings.Join(focus.Downstream, ", "))
+	}
+	if len(focus.Upstream) > 0 {
+		fmt.Fprintf(&b, " | used by: %s", strings.Join(focus.Upstream, ", "))
+	}
+	if len(deps) > 0 {
+		names := make([]string, len(deps))
+		for i, d := range deps {
+			names[i] = d.Name
+		}
+		fmt.Fprintf(&b, " | scope includes deps: %s", strings.Join(names, ", "))
+	}
 	return b.String()
 }
 
