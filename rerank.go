@@ -19,6 +19,8 @@ type RerankClient struct {
 	token  string // optional Bearer token (e.g. HF Inference Endpoint)
 }
 
+// NewRerankClient creates a client for a TEI cross-encoder reranking endpoint.
+// The token is optional and used for authenticated endpoints (e.g. Hugging Face Inference).
 func NewRerankClient(url, token string) *RerankClient {
 	return &RerankClient{client: &http.Client{}, url: url, token: token}
 }

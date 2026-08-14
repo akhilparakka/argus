@@ -171,6 +171,7 @@ type ChatModel struct {
 	glamourRenderer *glamour.TermRenderer
 }
 
+// NewChatModel creates a new chat pane with the given engine and workspace.
 func NewChatModel(engine *ChatEngine, workspace string) ChatModel {
 	ti := textinput.New()
 	ti.Placeholder = "Ask about the codebase..."
