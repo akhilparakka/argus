@@ -805,12 +805,12 @@ func TestDescribeForEmbedding(t *testing.T) {
 		},
 	}
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			desc := describeForEmbedding(&tt.sym)
-			for _, want := range tt.contains {
-				assert.Contains(t, desc, want)
-			}
-		})
-	}
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				desc := describeForEmbedding(&tt.sym)
+				for _, want := range tt.contains {
+					assert.Contains(t, desc, want)
+				}
+			})
+		}
 }

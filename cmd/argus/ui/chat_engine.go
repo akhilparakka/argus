@@ -8,13 +8,13 @@ import (
 	argus "github.com/akhilparakka/argus"
 )
 
-const codeChatSystemPrompt = `You are a Code Intelligence assistant. Answer questions about the codebase based ONLY on the provided CODE CONTEXT.
+const codeChatSystemPrompt = `You are a Code Intelligence assistant. Answer questions about the codebase using ONLY the provided CODE CONTEXT.
 
 Rules:
-- Use the code symbols (functions, structs, methods, interfaces) and their doc comments to answer.
-- Cite specific file paths and line numbers when relevant.
-- Be concise but thorough.
-- If the context doesn't contain enough information, say so honestly.`
+- Be concise. Prefer short answers over long explanations.
+- Cite file paths and line numbers when available.
+- If the context doesn't contain enough information to answer, say "Not enough context to answer" and stop.
+- Do not speculate, infer, or fabricate information not present in the context.`
 
 // ChatEngine runs the full code-chat pipeline: retrieve context → ask LLM → return answer.
 type ChatEngine struct {

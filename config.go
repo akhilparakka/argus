@@ -113,7 +113,8 @@ func (e *Engine) Close() error {
 // CodeChatResult is the output of a single code-chat query.
 type CodeChatResult struct {
 	Query   string
-	Answer  string
+	Context string    // raw context sent to the LLM
+	Answer  string    // LLM-synthesized answer (or context if no LLM)
 	Sources []CodeNode
 	Error   string
 }
@@ -133,6 +134,7 @@ func (e *Engine) Ask(ctx context.Context, query string, workspaceID string) (Cod
 
 	result := CodeChatResult{
 		Query:   query,
+		Context: ctxResult.Content,
 		Sources: ctxResult.Nodes,
 	}
 
@@ -170,10 +172,10 @@ func (e *Engine) Ask(ctx context.Context, query string, workspaceID string) (Cod
 	return result, nil
 }
 
-const codeChatSystemPrompt = `You are a Code Intelligence assistant. Answer questions about the codebase based ONLY on the provided CODE CONTEXT.
+const codeChatSystemPrompt = `You are a Code Intelligence assistant. Answer questions about the codebase using ONLY the provided CODE CONTEXT.
 
 Rules:
-- Use the code symbols (functions, structs, methods, interfaces) and their doc comments to answer.
-- Cite specific file paths and line numbers when relevant.
-- Be concise but thorough.
-- If the context doesn't contain enough information, say so honestly.`
+- Be concise. Prefer short answers over long explanations.
+- Cite file paths and line numbers when available.
+- If the context doesn't contain enough information to answer, say "Not enough context to answer" and stop.
+- Do not speculate, infer, or fabricate information not present in the context.`

@@ -19,19 +19,22 @@ type evalQuestion struct {
 }
 
 type evalResult struct {
-	Category       string  `json:"category"`
-	Query          string  `json:"query"`
-	Expects        string  `json:"expects"`
-	DurationMs     int64   `json:"duration_ms"`
-	Sources        int     `json:"sources"`
-	Components     int     `json:"components"`
-	TopScore       float64 `json:"top_score"`
-	ContextChars   int     `json:"context_chars"`
-	ContextLines   int     `json:"context_lines"`
-	CompLines      int     `json:"comp_lines"`
-	SymbolLines    int     `json:"symbol_lines"`
-	Top5           []topHit `json:"top_5"`
-	Error          string   `json:"error,omitempty"`
+	Category     string   `json:"category"`
+	Query        string   `json:"query"`
+	Expects      string   `json:"expects"`
+	DurationMs   int64    `json:"duration_ms"`
+	Sources      int      `json:"sources"`
+	Components   int      `json:"components"`
+	TopScore     float64  `json:"top_score"`
+	ContextChars int      `json:"context_chars"`
+	ContextLines int      `json:"context_lines"`
+	CompLines    int      `json:"comp_lines"`
+	SymbolLines  int      `json:"symbol_lines"`
+	Context      string   `json:"context"`
+	LLMAnswer    string   `json:"llm_answer"`
+	LLMChars     int      `json:"llm_chars"`
+	Top5         []topHit `json:"top_5"`
+	Error        string   `json:"error,omitempty"`
 }
 
 type topHit struct {
@@ -54,10 +57,10 @@ type evalSummary struct {
 }
 
 type catStats struct {
-	Queries   int     `json:"queries"`
-	AvgScore  float64 `json:"avg_top_score"`
-	AvgComps  float64 `json:"avg_components"`
-	AvgLines  float64 `json:"avg_context_lines"`
+	Queries  int     `json:"queries"`
+	AvgScore float64 `json:"avg_top_score"`
+	AvgComps float64 `json:"avg_components"`
+	AvgLines float64 `json:"avg_context_lines"`
 }
 
 var questions = []evalQuestion{
@@ -113,6 +116,46 @@ var questions = []evalQuestion{
 	{Category: "Code Quality/Patterns", Query: "What concurrency patterns are used?", Expects: "goroutines, channels, mutexes, errgroup"},
 	{Category: "Code Quality/Patterns", Query: "How is configuration managed across the project?", Expects: "config structs, env vars, toml"},
 	{Category: "Code Quality/Patterns", Query: "What testing patterns are used?", Expects: "test utilities, NATS test helpers, mocks"},
+
+	// ── Agent System Deep Dive ──────────────────────────────────────
+	{Category: "Agent System", Query: "How does the ReAct agent loop work step by step?", Expects: "agent loop, tool execution, plugin hooks, token budget"},
+	{Category: "Agent System", Query: "What plugins exist and how do they intercept agent operations?", Expects: "Plugin interface, ApprovalPlugin, TelemetryPlugin"},
+	{Category: "Agent System", Query: "How does the PM agent differ from the Coder agent?", Expects: "PM phases, Coder tools, role-specific prompts"},
+	{Category: "Agent System", Query: "How does the agent manage its token budget?", Expects: "ContextBudget, token counting, overflow detection"},
+	{Category: "Agent System", Query: "How does message pruning work in the agent?", Expects: "PruneMessages, tool result offloading"},
+
+	// ── Knowledge Graph Deep Dive ───────────────────────────────────
+	{Category: "Knowledge Graph", Query: "How does the batch extraction pipeline work?", Expects: "Worker, message buffering, batch flush, LLM extraction"},
+	{Category: "Knowledge Graph", Query: "How does entity resolution handle duplicates?", Expects: "EntityResolver, semantic search, LLM merge decisions"},
+	{Category: "Knowledge Graph", Query: "How does the ontology system define domain vocabularies?", Expects: "Ontology struct, EntityType, Relation, role-specific ontologies"},
+	{Category: "Knowledge Graph", Query: "How does the context retrieval pipeline fuse search results?", Expects: "ContextBuilder, semantic+BM25, RRF fusion"},
+
+	// ── API & Streaming Deep Dive ───────────────────────────────────
+	{Category: "API & Streaming", Query: "What HTTP endpoints does the API server expose?", Expects: "routes, sessions, chat, workspaces, SSE"},
+	{Category: "API & Streaming", Query: "How does SSE event streaming work with NATS?", Expects: "JetStream, session events, reconnect replay"},
+	{Category: "API & Streaming", Query: "What event types are streamed during an agent run?", Expects: "TextDelta, ToolCalled, ToolSuccess, Finish, Error"},
+
+	// ── Provider Deep Dive ──────────────────────────────────────────
+	{Category: "Providers", Query: "How does the Ollama provider stream responses?", Expects: "OllamaCloudProvider, /api/chat, NDJSON streaming"},
+	{Category: "Providers", Query: "How does the OpenAI provider differ from Ollama?", Expects: "OpenAIProvider, OpenAI SDK, telemetry spans"},
+
+	// ── Storage Deep Dive ───────────────────────────────────────────
+	{Category: "Storage", Query: "What does FalkorDB store vs PostgreSQL?", Expects: "graph entities/facts vs sessions/messages/resources"},
+	{Category: "Storage", Query: "How does the FalkorDB schema and index creation work?", Expects: "Schema(), range indexes, vector indexes, BM25"},
+
+	// ── MCP & Skills Deep Dive ──────────────────────────────────────
+	{Category: "MCP & Skills", Query: "How does MCP tool discovery and execution work?", Expects: "MCPManager, server connections, tool execution"},
+	{Category: "MCP & Skills", Query: "How does the skill registry find and parse SKILL.md files?", Expects: "Registry, YAML frontmatter, global+project paths"},
+
+	// ── Narrow / Pinpoint Questions ──────────────────────────────────
+	{Category: "Narrow/Pinpoint", Query: "What does the dualHandler struct do?", Expects: "log routing, api.log vs extraction.log"},
+	{Category: "Narrow/Pinpoint", Query: "What is the InvocationContext and what does it carry?", Expects: "SessionID, services, NATS connections"},
+	{Category: "Narrow/Pinpoint", Query: "What does the DelegationSource function return?", Expects: "source agent name from context"},
+	{Category: "Narrow/Pinpoint", Query: "What is the ClonePrefix constant used for?", Expects: "clone session identification"},
+	{Category: "Narrow/Pinpoint", Query: "What does the PropagatingSpanProcessor do?", Expects: "copies trace attributes to child spans"},
+	{Category: "Narrow/Pinpoint", Query: "What does the Kreuzberg service do?", Expects: "document extraction, PDF/Office/OCR"},
+	{Category: "Narrow/Pinpoint", Query: "What does the file tracker service track?", Expects: "file reads per session, write conflict detection"},
+	{Category: "Narrow/Pinpoint", Query: "What does the PMPhaseToolMap define?", Expects: "phase-to-tool mapping for PM agent"},
 }
 
 func main() {
@@ -121,11 +164,23 @@ func main() {
 		workspaceID = os.Args[1]
 	}
 
+	llmBaseURL := ""
+	llmModel := ""
+	llmAPIKey := ""
+	if cfg, err := loadLLMConfig(); err == nil {
+		llmBaseURL = cfg.LLMBaseURL
+		llmModel = cfg.LLMModel
+		llmAPIKey = cfg.LLMAPIKey
+	}
+
 	engine, err := argus.New(argus.Config{
 		FalkorDBAddr: "localhost:6382",
 		TEIURL:       "http://localhost:8085",
 		GraphName:    "argus",
 		RerankURL:    "http://localhost:8086",
+		LLMBaseURL:   llmBaseURL,
+		LLMModel:     llmModel,
+		LLMAPIKey:    llmAPIKey,
 	})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "engine init: %v\n", err)
@@ -141,6 +196,9 @@ func main() {
 	fmt.Println("╔" + strings.Repeat("═", 78) + "╗")
 	fmt.Println("║" + center("ARGUS RETRIEVAL EVALUATION", 78) + "║")
 	fmt.Println("║" + center(fmt.Sprintf("Terminalator Codebase — %d queries", len(questions)), 78) + "║")
+	if llmModel != "" {
+		fmt.Println("║" + center(fmt.Sprintf("LLM: %s", llmModel), 78) + "║")
+	}
 	fmt.Println("╚" + strings.Repeat("═", 78) + "╝")
 
 	categoryResults := make(map[string][]float64)
@@ -193,9 +251,12 @@ func main() {
 		er.Sources = len(result.Sources)
 		er.Components = compCount
 		er.TopScore = topScore
+		er.Context = result.Context
+		er.LLMAnswer = result.Answer
+		er.LLMChars = len(result.Answer)
 
-		fmt.Printf("  ⏱  %v | Sources: %d | Components: %d | Top score: %.4f\n",
-			elapsed.Round(time.Millisecond), len(result.Sources), compCount, topScore)
+		fmt.Printf("  ⏱  %v | Sources: %d | Components: %d | Top score: %.4f | Answer: %d chars\n",
+			elapsed.Round(time.Millisecond), len(result.Sources), compCount, topScore, len(result.Answer))
 		fmt.Printf("  %s\n", thin)
 
 		limit := 5
@@ -227,7 +288,7 @@ func main() {
 			fmt.Printf("       ... and %d more\n", len(result.Sources)-limit)
 		}
 
-		lines := strings.Split(result.Answer, "\n")
+		lines := strings.Split(result.Context, "\n")
 		compSectionEnd := 0
 		for li, line := range lines {
 			if strings.Contains(line, "RELEVANT CODE SYMBOLS") {
@@ -235,13 +296,26 @@ func main() {
 				break
 			}
 		}
-		er.ContextChars = len(result.Answer)
+		er.ContextChars = len(result.Context)
 		er.ContextLines = len(lines)
 		er.CompLines = compSectionEnd
 		er.SymbolLines = len(lines) - compSectionEnd
 
 		fmt.Printf("  Context: %d chars, %d lines (components: %d, symbols: %d)\n",
-			len(result.Answer), len(lines), compSectionEnd, len(lines)-compSectionEnd)
+			len(result.Context), len(lines), compSectionEnd, len(lines)-compSectionEnd)
+
+		// Show first 3 lines of LLM answer
+		answerLines := strings.Split(result.Answer, "\n")
+		preview := 3
+		if len(answerLines) < preview {
+			preview = len(answerLines)
+		}
+		for j := 0; j < preview; j++ {
+			fmt.Printf("  → %s\n", truncate(answerLines[j], 76))
+		}
+		if len(answerLines) > preview {
+			fmt.Printf("  → ... (%d more lines)\n", len(answerLines)-preview)
+		}
 
 		categoryResults[q.Category] = append(categoryResults[q.Category], topScore)
 		categoryComps[q.Category] = append(categoryComps[q.Category], compCount)
@@ -290,7 +364,7 @@ func main() {
 	}
 	fmt.Println()
 
-	// ── Save to file ─────────────────────────────────────────────────
+	// ── Save JSON ────────────────────────────────────────────────────
 	summary := evalSummary{
 		Timestamp:    time.Now().Format(time.RFC3339),
 		TotalQueries: totalQueries,
@@ -304,10 +378,103 @@ func main() {
 
 	evalDir := filepath.Join("cmd", "eval", "results")
 	os.MkdirAll(evalDir, 0755)
-	fname := filepath.Join(evalDir, fmt.Sprintf("eval_%s.json", time.Now().Format("20060102_150405")))
+	ts := time.Now().Format("20060102_150405")
+	jsonFile := filepath.Join(evalDir, fmt.Sprintf("eval_%s.json", ts))
 	data, _ := json.MarshalIndent(summary, "", "  ")
-	os.WriteFile(fname, data, 0644)
-	fmt.Printf("  Results saved to %s\n", fname)
+	os.WriteFile(jsonFile, data, 0644)
+	fmt.Printf("  JSON saved to %s\n", jsonFile)
+
+	// ── Save Markdown ─────────────────────────────────────────────────
+	mdFile := filepath.Join(evalDir, fmt.Sprintf("eval_%s.md", ts))
+	var md strings.Builder
+	md.WriteString("# Argus Retrieval Evaluation\n\n")
+	md.WriteString(fmt.Sprintf("**Date:** %s  \n", time.Now().Format("2006-01-02 15:04:05")))
+	md.WriteString(fmt.Sprintf("**Queries:** %d  \n", totalQueries))
+	if llmModel != "" {
+		md.WriteString(fmt.Sprintf("**LLM:** %s  \n", llmModel))
+	}
+	md.WriteString(fmt.Sprintf("**Avg time:** %dms  \n", (totalTime/time.Duration(totalQueries)).Milliseconds()))
+	md.WriteString(fmt.Sprintf("**Avg context:** %.0f lines  \n\n", float64(totalLines(results))/float64(totalQueries)))
+
+	md.WriteString("## Category Summary\n\n")
+	md.WriteString("| Category | Queries | Avg Score | Avg Comps | Avg Lines |\n")
+	md.WriteString("|----------|---------|-----------|-----------|----------|\n")
+	for cat, stats := range byCategory {
+		md.WriteString(fmt.Sprintf("| %s | %d | %.4f | %.1f | %.0f |\n",
+			cat, stats.Queries, stats.AvgScore, stats.AvgComps, stats.AvgLines))
+	}
+	md.WriteString("\n---\n\n")
+
+	for i, r := range results {
+		md.WriteString(fmt.Sprintf("## Q%d: %s\n\n", i+1, r.Query))
+		md.WriteString(fmt.Sprintf("**Category:** %s | **Expected:** %s | **Time:** %dms | **Sources:** %d | **Score:** %.4f\n\n",
+			r.Category, r.Expects, r.DurationMs, r.Sources, r.TopScore))
+
+		if r.Error != "" {
+			md.WriteString(fmt.Sprintf("**ERROR:** %s\n\n", r.Error))
+			continue
+		}
+
+		md.WriteString("### Top 5 Sources\n\n")
+		for j, h := range r.Top5 {
+			md.WriteString(fmt.Sprintf("%d. `[%s]` **%s** — `%s:%d` (%.4f)\n",
+				j+1, h.Kind, h.QualifiedName, h.FilePath, h.Line, h.Score))
+		}
+
+		md.WriteString(fmt.Sprintf("\n### Context (%d chars, %d lines)\n\n", r.ContextChars, r.ContextLines))
+		ctx := strings.TrimSpace(r.Context)
+		if ctx == "" {
+			md.WriteString("*(no context)*\n")
+		} else {
+			md.WriteString("```\n" + ctx + "\n```\n")
+		}
+
+		md.WriteString("\n### LLM Answer\n\n")
+		answer := strings.TrimSpace(r.LLMAnswer)
+		if answer == "" {
+			md.WriteString("*(no answer)*\n")
+		} else {
+			md.WriteString(answer + "\n")
+		}
+
+		md.WriteString("\n---\n\n")
+	}
+
+	os.WriteFile(mdFile, []byte(md.String()), 0644)
+	fmt.Printf("  Markdown saved to %s\n", mdFile)
+}
+
+func totalLines(results []evalResult) int {
+	var n int
+	for _, r := range results {
+		n += r.ContextLines
+	}
+	return n
+}
+
+type llmConfig struct {
+	LLMBaseURL string `json:"llm_base_url"`
+	LLMModel   string `json:"llm_model"`
+	LLMAPIKey  string `json:"llm_api_key"`
+}
+
+func loadLLMConfig() (*llmConfig, error) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return nil, err
+	}
+	data, err := os.ReadFile(filepath.Join(home, ".argus", "config.json"))
+	if err != nil {
+		return nil, err
+	}
+	var cfg llmConfig
+	if err := json.Unmarshal(data, &cfg); err != nil {
+		return nil, err
+	}
+	if cfg.LLMBaseURL == "" {
+		return nil, fmt.Errorf("no llm configured")
+	}
+	return &cfg, nil
 }
 
 func truncate(s string, max int) string {
