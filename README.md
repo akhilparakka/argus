@@ -6,14 +6,28 @@
 **Argus** is a Go library that indexes source code into a knowledge graph and answers natural language questions about it. It combines semantic search, BM25, call-graph traversal, and cross-encoder reranking to surface relevant symbols with citations.
 
 ```go
-// Index your codebase
-result, _ := indexer.Index(ctx, argus.IndexRequest{
-    Path: "./my-project",
-})
+// 1. Create an engine
+engine, _ := argus.New(argus.Config{
+    // Required
+    FalkorDBAddr: "localhost:6382",
+    TEIURL:       "http://localhost:8085",
 
-// Ask a question
+    // Optional: cross-encoder reranker for sharper relevance scoring
+    RerankURL: "http://localhost:8086",
+
+    // Optional: LLM for synthesized answers and component enrichment
+    LLMBaseURL: "http://localhost:11434",
+    LLMModel:   "llama3.1:8b",
+    LLMAPIKey:  "", // set if your LLM requires auth
+})
+defer engine.Close()
+
+// 2. Index a codebase
+result, _ := engine.Indexer.Index(ctx, argus.IndexRequest{Path: "./my-project"})
+
+// 3. Ask a question
 answer, _ := engine.Ask(ctx, "How does error handling work?")
-fmt.Println(answer.Context)  // symbols with file:line citations
+fmt.Println(answer.Answer) // synthesized answer with file:line citations
 ```
 
 ## Features
@@ -34,94 +48,98 @@ go get github.com/akhilparakka/argus
 
 ## Quick Start
 
-### 1. Start the backing services
+### 1. Start FalkorDB and TEI
+
+Argus needs two services: **FalkorDB** (graph database) and **TEI** (text embeddings inference).
 
 ```bash
+# Option A: Docker Compose (local)
 docker compose up -d
+
+# Option B: Your own instances
+# export FALKORDB_ADDR="falkordb.mydomain.com:6379"
+# export TEI_URL="https://tei.mydomain.com"
 ```
 
-This starts FalkorDB (graph DB), TEI (embeddings), and an optional reranker.
-
-### 2. Index a codebase
+### 2. Create an engine
 
 ```go
-package main
-
-import (
-    "context"
-    "fmt"
-    "log"
-
-    argus "github.com/akhilparakka/argus"
-)
-
-func main() {
-    client, err := argus.NewFalkorClient("localhost:6382", "myproject")
-    if err != nil {
-        log.Fatal(err)
-    }
-    defer client.Close()
-
-    embedder, err := argus.NewTEIEmbedderAuto("http://localhost:8085")
-    if err != nil {
-        log.Fatal(err)
-    }
-
-    indexer, _ := argus.NewIndexer(client, embedder, 8)
-    result, err := indexer.Index(context.Background(), argus.IndexRequest{
-        Path: "/path/to/codebase",
-    })
-    fmt.Printf("Indexed %d files, %d symbols\n", result.FilesProcessed, result.NodesCreated)
-}
-```
-
-### 3. Query the graph
-
-```go
-// Direct search APIs
-semanticResults, _ := client.SearchCodeSemantic(ctx, embedding, "", nil, 20)
-bm25Results, _ := client.SearchCodeBM25(ctx, "error handling", "", nil, 20)
-callGraph, _ := client.GetCallGraph(ctx, "pkg.(*Server).Handle", "forward", 3, 0)
-
-// Or use the high-level engine for synthesized answers
-engine, _ := argus.New(argus.Config{
+engine, err := argus.New(argus.Config{
+    // Required
     FalkorDBAddr: "localhost:6382",
     TEIURL:       "http://localhost:8085",
-    LLMBaseURL:   "http://localhost:11434", // optional
-})
 
-result, _ := engine.Ask(ctx, "How does the agent loop work?")
-fmt.Println(result.Answer)   // synthesized answer with citations
+    // Optional: LLM for synthesized answers (Ollama, OpenAI, etc.)
+    LLMBaseURL: "http://localhost:11434",
+    LLMModel:   "llama3.1:8b",
+    LLMAPIKey:  "", // set if your LLM requires auth
+
+    // Optional: reranker for sharper relevance scoring
+    RerankURL: "http://localhost:8086",
+})
+if err != nil {
+    log.Fatal(err)
+}
+defer engine.Close()
 ```
 
-## API Overview
+### 3. Index a codebase
 
-### Indexing
+```go
+result, err := engine.Indexer.Index(ctx, argus.IndexRequest{
+    Path: "/path/to/codebase",
+})
+fmt.Printf("Indexed %d files, %d symbols\n", result.FilesProcessed, result.NodesCreated)
+```
 
-| Function | Description |
-|----------|-------------|
-| `NewIndexer(client, embedder, workers, opts...)` | Create an indexer with optional LLM enrichment |
-| `Index(ctx, request)` | Index a directory recursively |
-| `IndexFile(ctx, path)` | Index a single file |
-| `DeleteCodeByFile(ctx, filePath)` | Remove a file's symbols from the graph |
+### 4. Ask questions
 
-### Search & Retrieval
+```go
+// With LLM configured: returns a synthesized natural language answer
+result, _ := engine.Ask(ctx, "How does the agent loop work?")
+fmt.Println(result.Answer)
 
-| Function | Description |
-|----------|-------------|
-| `SearchCodeSemantic(ctx, embedding, kind, scopeNames, limit)` | Vector similarity search |
-| `SearchCodeBM25(ctx, queryText, kind, scopeNames, limit)` | Full-text BM25 search |
-| `GetCallGraph(ctx, qualifiedName, direction, depth, maxResults)` | Caller/callee traversal |
-| `GetComponentTree(ctx)` | List all detected components with dependencies |
-| `NewCodeContextBuilder(client, embedder, rerankURL, token)` | Build a retrieval pipeline |
-| `Build(ctx, params)` | Build ranked context for a query |
+// Without LLM: returns raw formatted context
+result, _ := engine.Ask(ctx, "Show me error handling code")
+fmt.Println(result.Context) // ranked symbols with file:line citations
 
-### Chat / LLM Synthesis
+// Scoped to a single component
+result, _ := engine.Ask(ctx, "What does the embedding service do?",
+    &argus.ComponentScope{Name: "Embedding Service"},
+)
+```
 
-| Function | Description |
-|----------|-------------|
-| `New(config)` | Create engine with FalkorDB + TEI + optional LLM |
-| `Ask(ctx, query, scope...)` | Ask a question, returns sources + synthesized answer |
+## Configuration
+
+| Field | Required | Default | Description |
+|-------|----------|---------|-------------|
+| `FalkorDBAddr` | ✅ | — | FalkorDB host:port (Redis protocol) |
+| `TEIURL` | ✅ | — | TEI (text-embeddings-inference) endpoint |
+| `GraphName` | | `"argus"` | FalkorDB graph name |
+| `RerankURL` | | — | Cross-encoder reranker endpoint |
+| `RerankToken` | | — | Bearer token for authenticated reranker |
+| `LLMBaseURL` | | — | LLM API base URL (Ollama, OpenAI, etc.) |
+| `LLMModel` | | — | Model name for LLM synthesis |
+| `LLMAPIKey` | | — | API key for authenticated LLM endpoints |
+| `Workers` | | `8` | Concurrent indexer workers |
+| `SemanticLimit` | | `20` | Semantic search top-K |
+| `BM25Limit` | | `20` | BM25 search top-K |
+| `CallGraphDepth` | | `2` | Call-graph BFS expansion depth |
+| `ResultCap` | | `30` | Final result cap before rerank |
+
+## Low-Level API
+
+For custom pipelines, use the client directly:
+
+```go
+// Search APIs
+semantic, _ := client.SearchCodeSemantic(ctx, embedding, "", nil, 20)
+bm25, _ := client.SearchCodeBM25(ctx, "error handling", "", nil, 20)
+cg, _ := client.GetCallGraph(ctx, "pkg.(*Server).Handle", "forward", 3, 0)
+
+// Component APIs
+comps, _ := client.GetComponentTree(ctx)
+```
 
 ## CLI
 
@@ -147,19 +165,6 @@ Features: component picker (`Tab`), source expansion (`Ctrl+E`), text copy (`Ctr
 **Edges**: `DEFINES`, `CALLS`, `IMPLEMENTS`, `IMPORTS`, `CONTAINS`, `PART_OF`, `HAS_METHOD`.
 
 **Indexes**: vector index on `code_embedding`, full-text index on `doc_comment`.
-
-## Configuration
-
-The CLI stores config at `~/.argus/config.json`:
-
-```json
-{
-  "codebase_path": "/home/user/projects/myapp",
-  "llm_base_url": "http://localhost:11434",
-  "llm_model": "llama3.1:8b",
-  "llm_api_key": ""
-}
-```
 
 ## Development
 
