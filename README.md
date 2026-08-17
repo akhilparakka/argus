@@ -43,6 +43,10 @@ fmt.Println(answer.Answer) // synthesized answer with file:line citations
 ## Installation
 
 ```bash
+# CLI (interactive TUI)
+go install github.com/akhilparakka/argus/cmd/argus@latest
+
+# Library (import into your own code)
 go get github.com/akhilparakka/argus
 ```
 
@@ -143,16 +147,13 @@ comps, _ := client.GetComponentTree(ctx)
 
 ## CLI
 
-A terminal UI is included for interactive exploration:
+A terminal UI is included for interactive exploration.
 
 ```bash
-# Install
-go install github.com/akhilparakka/argus/cmd/argus@latest
-
 # Setup (one-time)
 argus init
 
-# Interactive TUI
+# Run
 argus
 ```
 
