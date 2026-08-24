@@ -374,3 +374,34 @@ func TestResolveCallEdges(t *testing.T) {
 	}
 	assert.Equal(t, 1, mainToLogin, "duplicate calls should be deduped")
 }
+
+// Fix-3 regression: same-name methods on different types must resolve via
+// the call's object expression instead of first-match-wins.
+func TestResolveCallEdges_ObjectReceiverPreference(t *testing.T) {
+	symbolsByName := map[string][]storedSymbol{
+		"Save": {
+			{uid: "A1", name: "Save", kind: "method", receiver: "*StoreA", filePath: "a.go", startLine: 1, endLine: 3},
+			{uid: "B1", name: "Save", kind: "method", receiver: "*StoreB", filePath: "b.go", startLine: 1, endLine: 3},
+		},
+	}
+	fi := map[string]*fileData{
+		"svc.go": {
+			symbols: []storedSymbol{
+				{uid: "S", name: "Svc", kind: "function", filePath: "svc.go", startLine: 10, endLine: 20},
+			},
+			calls: []CallSite{
+				{CalleeName: "Save", Object: "storeB", Line: 12, IsMethodCall: true}, // storeB vs StoreB → suffix match
+				{CalleeName: "Save", Object: "db", Line: 15, IsMethodCall: true},    // no hint → first candidate
+			},
+		},
+	}
+	edges := resolveCallEdges(fi, symbolsByName)
+	require.Len(t, edges, 2)
+
+	byObj := map[string]string{}
+	for _, e := range edges {
+		byObj[e.Object] = e.TargetUID
+	}
+	assert.Equal(t, "B1", byObj["storeB"], "object 'storeB' must prefer *StoreB receiver")
+	assert.Equal(t, "A1", byObj["db"], "unhinted call falls back to stable order")
+}

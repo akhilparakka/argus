@@ -33,6 +33,10 @@ type Config struct {
 	CallGraphDepth int // BFS expansion depth (default 2)
 	ResultCap      int // Final result cap (default 30)
 
+	// WorkspaceRoot enables text-level verification (dead-code scan) and
+	// import-corroborated component dependencies. Empty = legacy behavior.
+	WorkspaceRoot string
+
 	// Optional logger for indexer and retrieval diagnostics.
 	// If nil, both run silent.
 	Logger *slog.Logger
@@ -97,6 +101,9 @@ func New(cfg Config) (*Engine, error) {
 	var builderOpts []BuilderOption
 	if cfg.Logger != nil {
 		builderOpts = append(builderOpts, WithBuilderLogger(cfg.Logger))
+	}
+	if cfg.WorkspaceRoot != "" {
+		builderOpts = append(builderOpts, WithWorkspaceRoot(cfg.WorkspaceRoot))
 	}
 	builder := NewCodeContextBuilder(client, embedder, cfg.RerankURL, cfg.RerankToken, builderOpts...)
 

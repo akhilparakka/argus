@@ -44,6 +44,7 @@ type storedSymbol struct {
 	uid       string
 	name      string
 	kind      string
+	receiver  string // e.g. "*PgPool" — enables object-name matching at resolution
 	filePath  string
 	startLine int
 	endLine   int
@@ -105,16 +106,8 @@ var defaultIgnoreDirs = map[string]bool{
 	"site-packages": true,
 }
 
-// testFileSuffixes are test file patterns skipped during indexing.
-var testFileSuffixes = []string{
-	"_test.go",
-	".test.js", ".test.jsx", ".test.mjs",
-	".spec.js", ".spec.jsx", ".spec.mjs",
-}
-
-var testFilePrefixes = []string{
-	"test_",
-}
+// Test-file detection lives on each LanguagePlugin (TestFileSuffixes/
+// TestFilePrefixes) so conventions stay per-language.
 
 // fileEntry holds a file discovered during directory walking.
 type fileEntry struct {
@@ -409,6 +402,7 @@ func (idx *Indexer) Index(ctx context.Context, req IndexRequest) (*IndexResult, 
 				uid:       uid,
 				name:      node.Name,
 				kind:      node.Kind,
+				receiver:  node.Receiver,
 				filePath:  meta.relPath,
 				startLine: node.StartLine,
 				endLine:   node.EndLine,
@@ -769,17 +763,17 @@ func (idx *Indexer) walkDirectoryGit(req IndexRequest, repoRoot string) ([]fileE
 	for _, absPath := range paths {
 		base := filepath.Base(absPath)
 
-		if isTestFile(base) {
+		ext := filepath.Ext(base)
+		plugin, ok := LookupByExtension(ext)
+		if !ok {
+			continue
+		}
+
+		if plugin.IsTestFileName(base) {
 			continue
 		}
 
 		if len(ignoreSet) > 0 && pathContainsIgnored(absPath, req.Path, ignoreSet) {
-			continue
-		}
-
-		ext := filepath.Ext(base)
-		plugin, ok := LookupByExtension(ext)
-		if !ok {
 			continue
 		}
 
@@ -838,16 +832,16 @@ func (idx *Indexer) walkDirectoryFallback(req IndexRequest) ([]fileEntry, error)
 			return nil
 		}
 
-		// Skip test files
 		base := d.Name()
-		if isTestFile(base) {
-			return nil
-		}
 
 		ext := filepath.Ext(base)
 		plugin, ok := LookupByExtension(ext)
 		if !ok {
 			return nil // unsupported language
+		}
+
+		if plugin.IsTestFileName(base) {
+			return nil
 		}
 
 		// Apply language filter if specified
@@ -860,21 +854,6 @@ func (idx *Indexer) walkDirectoryFallback(req IndexRequest) ([]fileEntry, error)
 	})
 
 	return files, err
-}
-
-// isTestFile checks if a filename is a test file.
-func isTestFile(name string) bool {
-	for _, suffix := range testFileSuffixes {
-		if strings.HasSuffix(name, suffix) {
-			return true
-		}
-	}
-	for _, prefix := range testFilePrefixes {
-		if strings.HasPrefix(name, prefix) {
-			return true
-		}
-	}
-	return false
 }
 
 // hashFile computes the SHA-256 of a file, streaming so arbitrarily large
@@ -1015,15 +994,53 @@ func embedAll(ctx context.Context, embedder Embedder, texts []string, batchSize 
 // resolveCallEdges resolves call sites to CALLS edges using name-based lookup.
 // For each call, it finds the caller (by line containment) and callee (by name match).
 // Deduplicates: one CALLS edge per unique caller→callee pair (keeps first line).
+// resolveCallEdges resolves call sites to CALLS edges using name-based lookup.
+// For each call, it finds the caller (by line containment) and callee (by name
+// match). When a method name has multiple candidate definitions, an exact
+// object→receiver hint picks the winner conservatively (see inline comment).
 func resolveCallEdges(fileIndex map[string]*fileData, symbolsByName map[string][]storedSymbol) []CodeEdge {
-	// Track unique caller→callee pairs to deduplicate
 	type edgeKey struct{ callerUID, calleeUID string }
 	seen := make(map[edgeKey]bool)
 	var edges []CodeEdge
 
+	pickCallee := func(call CallSite) (storedSymbol, bool) {
+		candidates := symbolsByName[call.CalleeName]
+		if len(candidates) == 0 {
+			return storedSymbol{}, false
+		}
+
+		// Partition: methods first (for obj.Method()), then functions.
+		methods, fns := []storedSymbol{}, []storedSymbol{}
+		for _, c := range candidates {
+			if c.kind == "method" {
+				methods = append(methods, c)
+			} else if c.kind == "function" {
+				fns = append(fns, c)
+			}
+		}
+		pool := methods
+		if !call.IsMethodCall && len(fns) > 0 {
+			pool = fns
+		}
+		if len(pool) == 0 {
+			pool = candidates
+		}
+
+		// Exact object→receiver-base match beats order-based luck.
+		obj := strings.ToLower(strings.TrimSpace(call.Object))
+		if call.IsMethodCall && obj != "" {
+			for _, c := range pool {
+				base := strings.ToLower(strings.TrimPrefix(strings.TrimPrefix(c.receiver, "*"), "&"))
+				if base != "" && base == obj {
+					return c, true
+				}
+			}
+		}
+		return pool[0], true
+	}
+
 	for _, fd := range fileIndex {
 		for _, call := range fd.calls {
-			// 1. Find caller: which function/method in this file contains call.Line?
 			callerUID := ""
 			for _, sym := range fd.symbols {
 				if (sym.kind == "function" || sym.kind == "method") &&
@@ -1033,43 +1050,15 @@ func resolveCallEdges(fileIndex map[string]*fileData, symbolsByName map[string][
 				}
 			}
 			if callerUID == "" {
-				continue // call is at package level or unresolvable
+				continue // call outside any tracked function body
 			}
 
-			// 2. Find callee by name
-			calleeUID := ""
-
-			candidates := symbolsByName[call.CalleeName]
-			if len(candidates) == 0 {
-				continue // unresolved (stdlib, third-party, etc.)
+			callee, ok := pickCallee(call)
+			if !ok || callee.uid == callerUID || callee.uid == "" {
+				continue
 			}
 
-			if call.IsMethodCall {
-				// For method calls, prefer method kind
-				for _, c := range candidates {
-					if c.kind == "method" {
-						calleeUID = c.uid
-						break
-					}
-				}
-			}
-
-			// Fallback: any function/method with matching name
-			if calleeUID == "" {
-				for _, c := range candidates {
-					if c.kind == "function" || c.kind == "method" {
-						calleeUID = c.uid
-						break
-					}
-				}
-			}
-
-			if calleeUID == "" || callerUID == calleeUID {
-				continue // skip self-calls and unresolved
-			}
-
-			// 3. Deduplicate
-			key := edgeKey{callerUID, calleeUID}
+			key := edgeKey{callerUID, callee.uid}
 			if seen[key] {
 				continue
 			}
@@ -1077,12 +1066,12 @@ func resolveCallEdges(fileIndex map[string]*fileData, symbolsByName map[string][
 
 			edges = append(edges, CodeEdge{
 				SourceUID: callerUID,
-				TargetUID: calleeUID,
+				TargetUID: callee.uid,
 				Type:      "CALLS",
 				Line:      call.Line,
+				Object:    strings.TrimSpace(call.Object),
 			})
 		}
 	}
-
 	return edges
 }

@@ -54,11 +54,12 @@ func toBM25Query(text string) string {
 // CodeContextBuilder retrieves relevant code symbols for a natural language query.
 // Pipeline: embed query -> semantic + BM25 (concurrent) -> callgraph BFS -> RRF fusion -> cross-encoder rerank -> format.
 type CodeContextBuilder struct {
-	client      *FalkorClient
-	embedder    Embedder
-	rerankURL   string
-	rerankToken string
-	logger      *slog.Logger // optional — nil means silent
+	client        *FalkorClient
+	embedder      Embedder
+	rerankURL     string
+	rerankToken   string
+	logger        *slog.Logger // optional — nil means silent
+	workspaceRoot string       // enables import-corroborated dependency lists
 }
 
 // BuilderOption configures optional CodeContextBuilder behavior.
@@ -68,6 +69,12 @@ type BuilderOption func(*CodeContextBuilder)
 // degenerate embeddings, rerank problems). If unset, the builder runs silent.
 func WithBuilderLogger(l *slog.Logger) BuilderOption {
 	return func(b *CodeContextBuilder) { b.logger = l }
+}
+
+// WithWorkspaceRoot enables import-corroboration for component dependency
+// lists fetched during retrieval scope resolution.
+func WithWorkspaceRoot(root string) BuilderOption {
+	return func(b *CodeContextBuilder) { b.workspaceRoot = root }
 }
 
 // NewCodeContextBuilder creates a builder backed by the given FalkorDB client and embedder.
@@ -132,7 +139,7 @@ func (b *CodeContextBuilder) Build(ctx context.Context, params CodeContextBuilde
 	var components []ComponentNode
 	{
 		var err error
-		components, err = b.client.GetComponentTree(ctx)
+		components, err = b.client.GetComponentTree(ctx, b.workspaceRoot)
 		if err != nil {
 			b.logger.Warn("component tree fetch failed, continuing without component context", "error", err)
 		}

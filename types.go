@@ -32,6 +32,15 @@ type CodeEdge struct {
 	TargetUID string `json:"target_uid"`
 	Type      string `json:"type"`           // DEFINES | CALLS | IMPLEMENTS | IMPORTS | CONTAINS | PART_OF | HAS_METHOD
 	Line      int    `json:"line,omitempty"` // for CALLS: line where call happens
+
+	// CALLS-edge extras. SourceQName/TargetQName carry qualified names so
+	// consumers never have to join UIDs against the node list (GetCallGraph
+	// populates them; creation paths leave them empty). Object records the
+	// receiver expression of a method call (`db` in db.SaveUser(x)) as a
+	// disambiguation hint for same-name methods.
+	SourceQName string `json:"source_qname,omitempty"`
+	TargetQName string `json:"target_qname,omitempty"`
+	Object      string `json:"object,omitempty"`
 }
 
 // IndexRequest configures what to index.
@@ -61,6 +70,15 @@ type ComponentNode struct {
 	Symbols     []string `json:"symbols"`
 	Downstream  []string `json:"downstream"`
 	Upstream    []string `json:"upstream"`
+
+	// Dependency claims that could NOT be corroborated by an import in the
+	// claiming component's sources. Same-name call resolution fabricates
+	// these routinely (measured live: generic .Error()/.Subscribe() calls
+	// wired onto wrong-package twins). Kept visible — hints, not silence —
+	// but excluded from Downstream/Upstream so cards stay trustworthy.
+	// Empty when no workspace root was available for verification.
+	UnverifiedDownstream []string `json:"unverified_downstream,omitempty"`
+	UnverifiedUpstream   []string `json:"unverified_upstream,omitempty"`
 }
 
 // ComponentScope restricts retrieval to symbols belonging to a specific component.

@@ -114,10 +114,11 @@ func (m TUIModel) startIndexing() tea.Cmd {
 
 func (m TUIModel) loadComponents() tea.Cmd {
 	client := m.client
+	codebasePath := m.config.CodebasePath
 	return func() tea.Msg {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
-		comps, err := client.GetComponentTree(ctx)
+		comps, err := client.GetComponentTree(ctx, codebasePath)
 		return componentsDoneMsg{components: comps, err: err}
 	}
 }

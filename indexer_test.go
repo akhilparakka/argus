@@ -202,24 +202,34 @@ func TestIndexer_WalkWithCustomIgnore(t *testing.T) {
 
 // ── Test File Detection ──────────────────────────────────────────────
 
-func TestIsTestFile(t *testing.T) {
-	tests := []struct {
-		name   string
-		isTest bool
+func TestIsTestFileName_PerLanguage(t *testing.T) {
+	plugins := PluginsByLanguage()
+
+	cases := []struct {
+		lang Language
+		file string
+		want bool
 	}{
-		{"handler_test.go", true},
-		{"handler.go", false},
-		{"app.test.js", true},
-		{"app.spec.js", true},
-		{"app.js", false},
-		{"test_utils.py", true},
-		{"utils.py", false},
-		{"main.rs", false},
+		{LangGo, "handler_test.go", true},
+		{LangGo, "handler.go", false},
+		{LangGo, "test_main.go", false}, // `test_` prefix is NOT a Go convention
+
+		{LangJavaScript, "app.test.js", true},
+		{LangJavaScript, "app.spec.jsx", true},
+		{LangJavaScript, "app.js", false},
+
+		{LangPython, "test_utils.py", true}, // pytest prefix convention
+		{LangPython, "utils_test.py", true},
+		{LangPython, "utils.py", false},
+
+		{LangRust, "main.rs", false}, // Rust tests are inline #[cfg(test)]
 	}
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			assert.Equal(t, tt.isTest, isTestFile(tt.name))
+	for _, tc := range cases {
+		t.Run(string(tc.lang)+"/"+tc.file, func(t *testing.T) {
+			p, ok := plugins[tc.lang]
+			require.True(t, ok)
+			assert.Equal(t, tc.want, p.IsTestFileName(tc.file))
 		})
 	}
 }

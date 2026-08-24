@@ -199,14 +199,15 @@ func (c *FalkorClient) CreateCodeEdge(_ context.Context, edge CodeEdge) error {
 		MATCH (src:Code), (dst:Code)
 		WHERE id(src) = toInteger($src) AND id(dst) = toInteger($dst)
 		MERGE (src)-[e:%s]->(dst)
-		SET e.line = $line
+		SET e.line = $line, e.object = $object
 		RETURN e
 	`, edge.Type)
 
 	params := map[string]any{
-		"src":  edge.SourceUID,
-		"dst":  edge.TargetUID,
-		"line": edge.Line,
+		"src":    edge.SourceUID,
+		"dst":    edge.TargetUID,
+		"line":   edge.Line,
+		"object": edge.Object,
 	}
 
 	_, err := c.graph.Query(query, params, nil)
@@ -446,8 +447,10 @@ func (c *FalkorClient) GetCallGraph(_ context.Context, qualifiedName, direction 
 		       toString(id(r)) AS rel_uid,
 		       type(r) AS rel_type,
 		       r.line AS rel_line,
-		       startNode(r).qualified_name AS rel_src,
-		       endNode(r).qualified_name AS rel_dst
+		       toString(id(startNode(r))) AS rel_src_id,
+		       toString(id(endNode(r))) AS rel_dst_id,
+		       startNode(r).qualified_name AS rel_src_qname,
+		       endNode(r).qualified_name AS rel_dst_qname
 		LIMIT %d
 	`, relPattern, maxResults)
 
@@ -487,17 +490,17 @@ func (c *FalkorClient) GetCallGraph(_ context.Context, qualifiedName, direction 
 		relUID := getString(r, "rel_uid")
 		if relUID != "" && !seenEdges[relUID] {
 			seenEdges[relUID] = true
-			// For reverse queries, swap direction for display
-			srcUID := getString(r, "rel_src")
-			dstUID := getString(r, "rel_dst")
-			if direction == "reverse" {
-				srcUID, dstUID = dstUID, srcUID
-			}
+			// Edge endpoints are INTERNAL IDS — joinable against Nodes[].UID.
+			// Qualified names ride along as display hints. Storage direction
+			// is always caller→callee regardless of traversal direction, so
+			// no swapping: Source=caller, Target=callee in both modes.
 			graph.Edges = append(graph.Edges, CodeEdge{
-				SourceUID: srcUID,
-				TargetUID: dstUID,
-				Type:      getString(r, "rel_type"),
-				Line:      getInt(r, "rel_line"),
+				SourceUID:   getString(r, "rel_src_id"),
+				TargetUID:   getString(r, "rel_dst_id"),
+				SourceQName: getString(r, "rel_src_qname"),
+				TargetQName: getString(r, "rel_dst_qname"),
+				Type:        getString(r, "rel_type"),
+				Line:        getInt(r, "rel_line"),
 			})
 		}
 	}
@@ -505,23 +508,22 @@ func (c *FalkorClient) GetCallGraph(_ context.Context, qualifiedName, direction 
 	return graph, nil
 }
 
-// GetComponentTree returns all components with their child symbols and dependencies.
-func (c *FalkorClient) GetComponentTree(_ context.Context) ([]ComponentNode, error) {
+// GetComponentTree returns all components with their child symbols and
+// dependency lists. When workspaceRoot is non-empty, cross-component CALLS
+// claims are corroborated against imports in the claiming component's
+// sources: uncorroborated pairs (typically same-name resolution artifacts)
+// move to UnverifiedDownstream/Upstream instead of polluting the trusted
+// lists. Pass "" for legacy unfiltered behavior.
+func (c *FalkorClient) GetComponentTree(ctx context.Context, workspaceRoot string) ([]ComponentNode, error) {
 	query := `
 		MATCH (comp:Code {kind: "component"})
 		OPTIONAL MATCH (comp)<-[:PART_OF]-(sym:Code)
-		OPTIONAL MATCH (sym)-[:CALLS]->(down:Code)-[:PART_OF]->(downComp:Code)
-		WHERE downComp <> comp
-		OPTIONAL MATCH (up:Code)-[:CALLS]->(sym)-[:PART_OF]->(upComp:Code)
-		WHERE upComp <> comp
 		RETURN comp.name AS name,
 		       comp.role AS role,
 		       comp.doc_comment AS description,
 		       comp.file_path AS file_path,
 		       count(DISTINCT sym) AS symbol_count,
-		       collect(DISTINCT sym.qualified_name) AS symbols,
-		       collect(DISTINCT downComp.name) AS downstream,
-		       collect(DISTINCT upComp.name) AS upstream
+		       collect(DISTINCT sym.qualified_name) AS symbols
 		ORDER BY name
 	`
 
@@ -540,21 +542,99 @@ func (c *FalkorClient) GetComponentTree(_ context.Context) ([]ComponentNode, err
 			FilePath:    getString(r, "file_path"),
 			FileCount:   getInt(r, "symbol_count"),
 			Symbols:     dedupeStrings(getStringSlice(r, "symbols")),
-			Downstream:  dedupeStrings(getStringSlice(r, "downstream")),
-			Upstream:    dedupeStrings(getStringSlice(r, "upstream")),
 		}
 		comp.Color = roleColor(comp.Role)
 		components = append(components, comp)
 	}
+
+	// Dependency edges, aggregated per component pair.
+	pairQ := `
+		MATCH (a:Code)-[:PART_OF]->(ca:Code {kind: 'component'})
+		MATCH (a)-[:CALLS]->(b)-[:PART_OF]->(cb:Code {kind: 'component'})
+		WHERE ca <> cb
+		RETURN ca.name AS from, cb.name AS to, count(DISTINCT a) AS w
+	`
+	pr, err := c.graph.Query(pairQ, nil, nil)
+	if err != nil {
+		return components, fmt.Errorf("component dependency query: %w", err)
+	}
+
+	type pair struct{ weight int }
+	pairs := map[string]map[string]int{}
+	for pr.Next() {
+		r := pr.Record()
+		from, to, w := getString(r, "from"), getString(r, "to"), getInt(r, "w")
+		if pairs[from] == nil {
+			pairs[from] = map[string]int{}
+		}
+		pairs[from][to] += w
+	}
+
+	if workspaceRoot == "" {
+		// Legacy mode: everything lands in the trusted lists.
+		for from, tos := range pairs {
+			for to := range tos {
+				addDep(components, from, to, true, true)
+			}
+		}
+		return components, nil
+	}
+
+	verified := VerifyComponentImports(workspaceRoot, components, pairs)
+	for from, tos := range pairs {
+		for to := range tos {
+			ok := verified[from+"/"+to]
+			addDep(components, from, to, true, ok)
+			addDep(components, to, from, false, ok)
+		}
+	}
 	return components, nil
 }
 
+// depKey is "fromComponent/toComponent".
+type depKey = string
+
+func addDep(components []ComponentNode, name, dep string, downstream, verified bool) {
+	for i := range components {
+		if components[i].Name != name {
+			continue
+		}
+		if downstream {
+			if verified {
+				components[i].Downstream = appendUniqueStr(components[i].Downstream, dep)
+			} else {
+				components[i].UnverifiedDownstream = appendUniqueStr(components[i].UnverifiedDownstream, dep)
+			}
+		} else {
+			if verified {
+				components[i].Upstream = appendUniqueStr(components[i].Upstream, dep)
+			} else {
+				components[i].UnverifiedUpstream = appendUniqueStr(components[i].UnverifiedUpstream, dep)
+			}
+		}
+		return
+	}
+}
+
+func appendUniqueStr(list []string, v string) []string {
+	for _, x := range list {
+		if x == v {
+			return list
+		}
+	}
+	return append(list, v)
+}
+
+// UpdateComponentMeta updates a component's name, role, description, and
+// qualified_name after LLM enrichment.
+//
+// The node is matched on file_path — the stable natural key shared with
+// UpsertCodeNode's MERGE — NEVER on the mutable qualified_name. Renaming
+// component A to a name component B will later also receive makes
+// qname-based matching hijack the wrong node (observed live: both api dirs
 // DeleteOrphanComponents removes :Code component nodes that no longer have
-// any symbols attached via PART_OF. This happens when every file in a
-// component's directory is deleted or becomes unsupported — file deletion
-// cascades to symbols (DETACH DELETE) but never touches the directory-keyed
-// component node itself, leaving a ghost that would otherwise appear in
-// GetComponentTree forever. Returns the number of components removed.
+// any symbols attached via PART_OF (ghosts left when a directory's last file
+// disappears). Returns the number removed.
 func (c *FalkorClient) DeleteOrphanComponents(_ context.Context) (int64, error) {
 	query := `
 		MATCH (comp:Code {kind: "component"})
@@ -562,7 +642,6 @@ func (c *FalkorClient) DeleteOrphanComponents(_ context.Context) (int64, error) 
 		DELETE comp
 		RETURN count(*) AS deleted
 	`
-
 	result, err := c.graph.Query(query, nil, nil)
 	if err != nil {
 		return 0, fmt.Errorf("delete orphan components: %w", err)
@@ -573,14 +652,8 @@ func (c *FalkorClient) DeleteOrphanComponents(_ context.Context) (int64, error) 
 	return int64(getInt(result.Record(), "deleted")), nil
 }
 
-// GetComponentsSymbolSummaries returns, for every component in the graph,
-// its CURRENT full symbol list formatted as one-line descriptions.
-// Key: component file_path (the same key EnrichComponents uses).
-//
-// This exists because the indexer's in-memory `extracted` slice only covers
-// files changed in the current run — enriching from it alone would describe
-// components using partial/stale symbol lists. The graph is the source of
-// truth for what a component contains right now.
+// GetComponentsSymbolSummaries returns each component's CURRENT full symbol
+// list as one-line descriptions, keyed by component file_path.
 func (c *FalkorClient) GetComponentsSymbolSummaries(_ context.Context) (map[string][]string, error) {
 	query := `
 		MATCH (comp:Code {kind: "component"})<-[:PART_OF]-(sym:Code)
@@ -588,12 +661,10 @@ func (c *FalkorClient) GetComponentsSymbolSummaries(_ context.Context) (map[stri
 		RETURN comp.file_path AS path,
 		       sym.kind + " " + sym.name + COALESCE(" " + sym.signature, "") AS desc
 	`
-
 	result, err := c.graph.Query(query, nil, nil)
 	if err != nil {
 		return nil, fmt.Errorf("get component symbol summaries: %w", err)
 	}
-
 	summaries := make(map[string][]string)
 	for result.Next() {
 		r := result.Record()
@@ -607,13 +678,6 @@ func (c *FalkorClient) GetComponentsSymbolSummaries(_ context.Context) (map[stri
 	return summaries, nil
 }
 
-// UpdateComponentMeta updates a component's name, role, description, and
-// qualified_name after LLM enrichment.
-//
-// The node is matched on file_path — the stable natural key shared with
-// UpsertCodeNode's MERGE — NEVER on the mutable qualified_name. Renaming
-// component A to a name component B will later also receive makes
-// qname-based matching hijack the wrong node (observed live: both api dirs
 // converged onto one node). file_path cannot collide.
 func (c *FalkorClient) UpdateComponentMeta(_ context.Context, filePath, newName, role, description string) error {
 	newQName := "component:" + newName
@@ -872,15 +936,16 @@ func (c *FalkorClient) createEdgeChunk(edgeType string, edges []CodeEdge) error 
 		MATCH (src:Code), (dst:Code)
 		WHERE id(src) = toInteger(e.src) AND id(dst) = toInteger(e.dst)
 		MERGE (src)-[r:%s]->(dst)
-		SET r.line = e.line
+		SET r.line = e.line, r.object = e.object
 	`, edgeType)
 
 	batch := make([]any, len(edges))
 	for i, e := range edges {
 		batch[i] = map[string]any{
-			"src":  e.SourceUID,
-			"dst":  e.TargetUID,
-			"line": e.Line,
+			"src":    e.SourceUID,
+			"dst":    e.TargetUID,
+			"line":   e.Line,
+			"object": e.Object,
 		}
 	}
 
