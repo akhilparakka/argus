@@ -2,6 +2,7 @@ package argus
 
 import (
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -244,4 +245,133 @@ func filterByKind(symbols []CodeNode, kind string) []CodeNode {
 		}
 	}
 	return out
+}
+
+// ── Constants & Variables (P0) ────────────────────────────────────────
+
+func TestExtract_GoConstsAndVars(t *testing.T) {
+	const src = `package config
+
+// MaxIterations bounds the ReAct loop.
+const MaxIterations = 20
+
+const (
+	A = 1
+	B = 2
+)
+
+// PMPhaseToolMap maps PM phases to tool names.
+var PMPhaseToolMap = map[string][]string{"plan": {"view"}}
+
+var handler = func() { }
+`
+	p, err := NewParser(LangGo)
+	require.NoError(t, err)
+	defer p.Close()
+	res, err := p.ParseBytes([]byte(src))
+	require.NoError(t, err)
+	ext, err := NewExtractor(LangGo)
+	require.NoError(t, err)
+	er, err := ext.Extract(res)
+	require.NoError(t, err)
+
+	got := map[string]CodeNode{}
+	for _, s := range er.Symbols {
+		if s.Kind == "constant" || s.Kind == "variable" {
+			got[s.Name] = s
+		}
+	}
+	for _, name := range []string{"MaxIterations", "A", "B", "PMPhaseToolMap", "handler"} {
+		s, ok := got[name]
+		assert.True(t, ok, "missing %s", name)
+		if ok {
+			assert.NotEmpty(t, s.Signature, name)
+			assert.Greater(t, s.StartLine, 0, name)
+		}
+	}
+	assert.Contains(t, got["MaxIterations"].DocComment, "bounds the ReAct loop")
+	assert.Contains(t, got["MaxIterations"].Signature, "= 20")
+}
+
+func TestExtract_RustConstStatic(t *testing.T) {
+	const src = `pub const MAX: usize = 10;
+static NAME: &str = "x";
+pub fn main() {}
+`
+	p, err := NewParser(LangRust)
+	require.NoError(t, err)
+	defer p.Close()
+	res, _ := p.ParseBytes([]byte(src))
+	ext, _ := NewExtractor(LangRust)
+	er, err := ext.Extract(res)
+	require.NoError(t, err)
+
+	kinds := map[string]string{}
+	for _, s := range er.Symbols {
+		kinds[s.Name] = s.Kind
+	}
+	assert.Equal(t, "constant", kinds["MAX"])
+	assert.Equal(t, "constant", kinds["NAME"])
+}
+
+func TestExtract_JSConstStringVsArrowPriority(t *testing.T) {
+	const src = `const MAX_RETRIES = 3;
+const handler = () => { return 1; };
+`
+	p, err := NewParser(LangJavaScript)
+	require.NoError(t, err)
+	defer p.Close()
+	res, _ := p.ParseBytes([]byte(src))
+	ext, _ := NewExtractor(LangJavaScript)
+	er, err := ext.Extract(res)
+	require.NoError(t, err)
+
+	kinds := map[string]string{}
+	for _, s := range er.Symbols {
+		kinds[s.Name] = s.Kind
+	}
+	assert.Equal(t, "constant", kinds["MAX_RETRIES"])
+	assert.Equal(t, "function", kinds["handler"], "arrow capture must win over constant")
+}
+
+func TestExtract_PythonUpperSnakeOnly(t *testing.T) {
+	const src = "MAX_RETRIES = 3\nruntime_var = compute()\n"
+	p, err := NewParser(LangPython)
+	require.NoError(t, err)
+	defer p.Close()
+	res, _ := p.ParseBytes([]byte(src))
+	ext, _ := NewExtractor(LangPython)
+	er, err := ext.Extract(res)
+	require.NoError(t, err)
+
+	var names []string
+	for _, s := range er.Symbols {
+		if s.Kind == "constant" {
+			names = append(names, s.Name)
+		}
+	}
+	assert.Contains(t, names, "MAX_RETRIES")
+	assert.NotContains(t, names, "runtime_var")
+}
+
+func TestExtract_NoAnonymousFunctionNoise(t *testing.T) {
+	const src = `package x
+
+func Run() {
+	go func() { }()
+	f := func() { }
+	_ = f
+}
+`
+	p, err := NewParser(LangGo)
+	require.NoError(t, err)
+	defer p.Close()
+	res, _ := p.ParseBytes([]byte(src))
+	ext, _ := NewExtractor(LangGo)
+	er, err := ext.Extract(res)
+	require.NoError(t, err)
+
+	for _, s := range er.Symbols {
+		assert.NotEqual(t, "", strings.TrimSpace(s.Name), "nameless symbols must not leak into results")
+	}
 }

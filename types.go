@@ -10,7 +10,7 @@ type CodeNode struct {
 	UID           string    `json:"uid,omitempty"`
 	Name          string    `json:"name"`
 	QualifiedName string    `json:"qualified_name"`
-	Kind          string    `json:"kind"` // function | method | struct | interface | file | package | component
+	Kind          string    `json:"kind"` // function | method | struct | interface | class | trait | constant | variable | file | package | component
 	FilePath      string    `json:"file_path"`
 	StartLine     int       `json:"start_line"`
 	EndLine       int       `json:"end_line"`

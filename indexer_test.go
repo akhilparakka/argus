@@ -2,6 +2,7 @@ package argus
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"log/slog"
 	"os"
@@ -675,12 +676,19 @@ type mockEmbedder struct {
 	dim       int
 	callCount int
 	mu        sync.Mutex
+	failCalls map[int]error // call index (0-based) → error to return
 }
 
 func (m *mockEmbedder) Embed(_ context.Context, texts []string) ([][]float32, error) {
 	m.mu.Lock()
+	idx := m.callCount
 	m.callCount++
+	err := m.failCalls[idx]
 	m.mu.Unlock()
+
+	if err != nil {
+		return nil, err
+	}
 
 	result := make([][]float32, len(texts))
 	for i := range texts {
@@ -695,47 +703,82 @@ func (m *mockEmbedder) Embed(_ context.Context, texts []string) ([][]float32, er
 
 func (m *mockEmbedder) Dimension() int { return m.dim }
 
-func TestEmbedParallel_SingleWorker(t *testing.T) {
+func TestEmbedAll_SingleBatch(t *testing.T) {
 	emb := &mockEmbedder{dim: 4}
 	texts := []string{"hello", "world"}
 
-	result, err := embedParallel(context.Background(), emb, texts, 1)
-	require.NoError(t, err)
+	result, errs := embedAll(context.Background(), emb, texts, 32)
+	require.NoError(t, errFrom(errs))
 	assert.Len(t, result, 2)
 	assert.Len(t, result[0], 4)
-	assert.Equal(t, 1, emb.callCount, "single worker should call Embed once")
+	assert.Equal(t, 1, emb.callCount, "small input = single batch call")
+	for _, e := range errs {
+		assert.NoError(t, e)
+	}
 }
 
-func TestEmbedParallel_MultipleWorkers(t *testing.T) {
+func TestEmbedAll_SequentialChunks(t *testing.T) {
 	emb := &mockEmbedder{dim: 4}
-	texts := make([]string, 100)
-	for i := range texts {
-		texts[i] = "text"
-	}
+	texts := make([]string, 100) // 4 chunks at batchSize=32
 
-	result, err := embedParallel(context.Background(), emb, texts, 4)
-	require.NoError(t, err)
+	result, errs := embedAll(context.Background(), emb, texts, 32)
+	require.NoError(t, errFrom(errs))
 	assert.Len(t, result, 100)
-
-	// All embeddings should be non-nil
 	for i, r := range result {
 		assert.Len(t, r, 4, "embedding %d should have correct dimension", i)
 	}
-
-	emb.mu.Lock()
-	assert.Equal(t, 4, emb.callCount, "should use 4 workers")
-	emb.mu.Unlock()
+	assert.Equal(t, 4, emb.callCount, "100 texts @ 32/batch = 4 sequential calls")
 }
 
-func TestEmbedParallel_FewTexts(t *testing.T) {
-	emb := &mockEmbedder{dim: 4}
-	texts := []string{"a", "b", "c"}
+// The regression this guards against: concurrent embedding + all-or-nothing
+// discarded an ENTIRE run when one chunk timed out. embedAll must retry a
+// failed chunk and keep every other chunk's work.
+func TestEmbedAll_RetriesFailedChunk(t *testing.T) {
+	emb := &mockEmbedder{dim: 4, failCalls: map[int]error{1: fmt.Errorf("timeout")}}
+	texts := make([]string, 64) // 2 chunks; chunk #1 fails once then succeeds on retry
 
-	// With 4 workers but only 3 texts (< 4*2), should fall back to single call
-	result, err := embedParallel(context.Background(), emb, texts, 4)
-	require.NoError(t, err)
-	assert.Len(t, result, 3)
-	assert.Equal(t, 1, emb.callCount, "too few texts should use single call")
+	result, errs := embedAll(context.Background(), emb, texts, 32)
+	require.NoError(t, errFrom(errs))
+	assert.Len(t, result, 64)
+	for i, r := range result {
+		assert.NotNil(t, r, "embedding %d must be present after retry", i)
+	}
+	assert.Equal(t, 3, emb.callCount, "2 chunks + 1 retry")
+}
+
+func TestEmbedAll_PartialRetention(t *testing.T) {
+	// Call order: chunk0→call0(ok) · chunk1→call1(fail),retry call2(fail)=exhausted · chunk2→call3(ok)
+	emb := &mockEmbedder{dim: 4, failCalls: map[int]error{
+		1: fmt.Errorf("timeout"),
+		2: fmt.Errorf("timeout"),
+	}}
+	texts := make([]string, 96) // 3 chunks of 32
+
+	result, errs := embedAll(context.Background(), emb, texts, 32)
+
+	for i := 0; i < 32; i++ {
+		assert.NoError(t, errs[i], "chunk 0 has no error")
+		assert.NotNil(t, result[i])
+	}
+	for i := 32; i < 64; i++ {
+		assert.Error(t, errs[i], "exhausted chunk reports per-text error")
+		assert.Nil(t, result[i], "failed chunk leaves nil vectors, not garbage")
+	}
+	for i := 64; i < 96; i++ {
+		assert.NoError(t, errs[i], "chunk 2 recovered independently")
+		assert.NotNil(t, result[i])
+	}
+	assert.Equal(t, 4, emb.callCount)
+}
+
+// errFrom collapses a per-text error slice into testify-friendly form.
+func errFrom(errs []error) error {
+	for _, e := range errs {
+		if e != nil {
+			return e
+		}
+	}
+	return nil
 }
 
 // ── Float32 Conversion Test ──────────────────────────────────────────
@@ -801,12 +844,12 @@ func TestDescribeForEmbedding(t *testing.T) {
 		},
 	}
 
-		for _, tt := range tests {
-			t.Run(tt.name, func(t *testing.T) {
-				desc := describeForEmbedding(&tt.sym)
-				for _, want := range tt.contains {
-					assert.Contains(t, desc, want)
-				}
-			})
-		}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			desc := describeForEmbedding(&tt.sym)
+			for _, want := range tt.contains {
+				assert.Contains(t, desc, want)
+			}
+		})
+	}
 }

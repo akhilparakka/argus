@@ -21,7 +21,15 @@
   name: (identifier) @name
   body: (block) @body) @struct
 
-; ── Function calls ─────────────────────────────────────────────────────
+; ── Module-level constants ─────────────────────────────────────────────
+; UPPER_SNAKE assignments at module scope. The extractor drops non-UPPER
+; names so runtime assignments don't pollute the constant kind.
+(module
+  (expression_statement
+    (assignment
+      left: (identifier) @name))) @constant
+
+; ── Function calls ──────────────────────────────────────────────────────
 ; Direct function call: foo()
 (call
   function: (identifier) @callee) @call

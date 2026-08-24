@@ -3,6 +3,8 @@ package argus
 import (
 	"context"
 	"fmt"
+	"io"
+	"log/slog"
 	"sort"
 	"strings"
 	"time"
@@ -56,17 +58,32 @@ type CodeContextBuilder struct {
 	embedder    Embedder
 	rerankURL   string
 	rerankToken string
+	logger      *slog.Logger // optional — nil means silent
+}
+
+// BuilderOption configures optional CodeContextBuilder behavior.
+type BuilderOption func(*CodeContextBuilder)
+
+// WithBuilderLogger sets a logger for retrieval diagnostics (search failures,
+// degenerate embeddings, rerank problems). If unset, the builder runs silent.
+func WithBuilderLogger(l *slog.Logger) BuilderOption {
+	return func(b *CodeContextBuilder) { b.logger = l }
 }
 
 // NewCodeContextBuilder creates a builder backed by the given FalkorDB client and embedder.
 // rerankURL and rerankToken are optional; if empty, reranking is skipped.
-func NewCodeContextBuilder(client *FalkorClient, embedder Embedder, rerankURL, rerankToken string) *CodeContextBuilder {
-	return &CodeContextBuilder{
+func NewCodeContextBuilder(client *FalkorClient, embedder Embedder, rerankURL, rerankToken string, opts ...BuilderOption) *CodeContextBuilder {
+	b := &CodeContextBuilder{
 		client:      client,
 		embedder:    embedder,
 		rerankURL:   rerankURL,
 		rerankToken: rerankToken,
+		logger:      slog.New(slog.NewTextHandler(io.Discard, nil)),
 	}
+	for _, opt := range opts {
+		opt(b)
+	}
+	return b
 }
 
 // CodeContext is the result of a code retrieval pipeline.
@@ -74,6 +91,13 @@ type CodeContext struct {
 	Nodes   []CodeNode
 	Query   string
 	Content string // formatted context string for LLM consumption
+
+	// ScopeResolved reports whether a requested ComponentScope actually
+	// matched a component in the graph. False + non-nil scope means the
+	// caller used a stale/unknown name (e.g. after LLM enrichment renamed
+	// it) — results are empty for that reason, NOT because the question
+	// was hard. Surfaces in CodeChatResult so UIs can self-heal.
+	ScopeResolved bool
 }
 
 // CodeContextBuilderParams holds the user query and workspace information.
@@ -94,6 +118,14 @@ func (b *CodeContextBuilder) Build(ctx context.Context, params CodeContextBuilde
 		return CodeContext{}, fmt.Errorf("embed query: %w", err)
 	}
 
+	// Guard against zero/degenerate query embeddings — cosine similarity
+	// against a zero vector is meaningless and pollutes RRF fusion with
+	// arbitrary nodes. Fall back to BM25-only.
+	skipSemantic := isZeroVector(embeddedQuery[0])
+	if skipSemantic {
+		b.logger.Warn("query embedding is zero vector, falling back to BM25 only", "query", params.Query)
+	}
+
 	// 2. Concurrent semantic + BM25 + component tree fetch.
 	// Failures in any search are logged but not fatal — we still fuse what we have.
 	// Component tree is always fetched first (needed to resolve scope).
@@ -102,7 +134,7 @@ func (b *CodeContextBuilder) Build(ctx context.Context, params CodeContextBuilde
 		var err error
 		components, err = b.client.GetComponentTree(ctx)
 		if err != nil {
-			// Silently continue without component context.
+			b.logger.Warn("component tree fetch failed, continuing without component context", "error", err)
 		}
 	}
 
@@ -110,15 +142,22 @@ func (b *CodeContextBuilder) Build(ctx context.Context, params CodeContextBuilde
 	var scopeNames []string
 	if params.Scope != nil {
 		scopeNames = resolveComponentScope(params.Scope, components)
+		if len(scopeNames) > 0 && !componentExists(params.Scope.Name, components) {
+			b.logger.Warn("scoped query names a component missing from the graph; results may be empty",
+				"scope", params.Scope.Name)
+		}
 	}
 
 	var semanticNodes, bm25Nodes []CodeNode
 	eg, egctx := errgroup.WithContext(ctx)
 	eg.Go(func() error {
+		if skipSemantic {
+			return nil
+		}
 		var err error
 		semanticNodes, err = b.client.SearchCodeSemantic(egctx, toFloat64Slice(embeddedQuery[0]), "", scopeNames, defaultSemanticSearchLimit)
 		if err != nil {
-			// Silently continue with empty semantic results.
+			b.logger.Warn("semantic search failed", "error", err)
 		}
 		return nil
 	})
@@ -128,7 +167,7 @@ func (b *CodeContextBuilder) Build(ctx context.Context, params CodeContextBuilde
 		bm25Query := toBM25Query(params.Query)
 		bm25Nodes, err = b.client.SearchCodeBM25(egctx, bm25Query, "", scopeNames, defaultBM25SearchLimit)
 		if err != nil {
-			// Silently continue with empty BM25 results.
+			b.logger.Warn("BM25 search failed", "error", err)
 		}
 		return nil
 	})
@@ -140,6 +179,12 @@ func (b *CodeContextBuilder) Build(ctx context.Context, params CodeContextBuilde
 	// 3. Call-graph BFS: expand top semantic hits forward defaultCallGraphExpansionDepth hops.
 	// This discovers callees the user probably cares about even if they
 	// didn't name them in the query.
+	//
+	// Known behavior (deliberate, revisit if scoped answers feel noisy):
+	// GetCallGraph has no scope filter, so in scoped queries this expansion
+	// can pull in symbols from OUTSIDE the scope's components. RRF gives
+	// them half weight as supplementary context; the formatted context does
+	// not currently label them as out-of-scope.
 	var callGraphNodes []CodeNode
 	for i, hit := range semanticNodes {
 		if i >= defaultCallGraphTopHits {
@@ -157,6 +202,10 @@ func (b *CodeContextBuilder) Build(ctx context.Context, params CodeContextBuilde
 
 	// 5. Cross-encoder rerank (optional): reorder the RRF-fused symbols by
 	// joint query relevance so the most pertinent code surfaces at the top.
+	// A safety blend guarantees the reranker can REORDER but never EVOKE:
+	// measured once in eval, it buried a rank-24 answer past the result cap.
+	// blendRerankSafety keeps its head order while re-admitting every fused
+	// candidate it dropped, in original RRF order.
 	if b.rerankURL != "" && len(fused) > 1 {
 		rc := NewRerankClient(b.rerankURL, b.rerankToken)
 		texts := make([]string, len(fused))
@@ -180,7 +229,10 @@ func (b *CodeContextBuilder) Build(ctx context.Context, params CodeContextBuilde
 					reordered = append(reordered, fused[idx])
 				}
 			}
-			fused = reordered
+			fused = blendRerankSafety(reordered, fused)
+			b.logger.Debug("rerank blended", "in", len(fused))
+		} else if rerr != nil {
+			b.logger.Warn("rerank failed, keeping RRF order", "error", rerr)
 		}
 	}
 
@@ -220,12 +272,42 @@ func (b *CodeContextBuilder) Build(ctx context.Context, params CodeContextBuilde
 
 	// 8. Format into LLM-ready context.
 	codeCtx := CodeContext{
-		Nodes:   fused,
-		Query:   params.Query,
-		Content: contextContent,
+		Nodes:         fused,
+		Query:         params.Query,
+		Content:       contextContent,
+		ScopeResolved: params.Scope == nil || componentExists(params.Scope.Name, components),
 	}
 
 	return codeCtx, nil
+}
+
+// blendRerankSafety merges the reranker's order back over the RRF-fused list:
+// reranked head first, then any fused candidate the reranker dropped, in
+// original fusion order, capped at defaultFinalResultCap. Reordering power is
+// preserved; eviction is impossible. Both slices reference the same candidate
+// pool, so the result is a permutation of `fused` truncated to cap.
+func blendRerankSafety(reranked, fused []CodeNode) []CodeNode {
+	out := make([]CodeNode, 0, len(fused))
+	seen := make(map[string]bool, len(fused))
+	for _, n := range reranked {
+		if len(out) >= defaultFinalResultCap {
+			return out
+		}
+		if !seen[n.QualifiedName] {
+			out = append(out, n)
+			seen[n.QualifiedName] = true
+		}
+	}
+	for _, n := range fused {
+		if len(out) >= defaultFinalResultCap {
+			break
+		}
+		if !seen[n.QualifiedName] {
+			out = append(out, n)
+			seen[n.QualifiedName] = true
+		}
+	}
+	return out
 }
 
 // fusionCodeNodes merges semantic, BM25, and callgraph results using RRF.
@@ -589,4 +671,27 @@ func toFloat64Slice(v []float32) []float64 {
 		out[i] = float64(f)
 	}
 	return out
+}
+
+// isZeroVector returns true if every element is zero (degenerate embedding).
+func isZeroVector(v []float32) bool {
+	for _, f := range v {
+		if f != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// componentExists reports whether name matches a component in the tree.
+// Used to warn when a scope references a component the graph doesn't have
+// (e.g. stale UI state after re-enrichment renamed it) — otherwise scoped
+// searches fail silently with empty results.
+func componentExists(name string, components []ComponentNode) bool {
+	for _, c := range components {
+		if c.Name == name {
+			return true
+		}
+	}
+	return false
 }

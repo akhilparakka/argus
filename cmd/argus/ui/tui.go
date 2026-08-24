@@ -74,13 +74,13 @@ func NewTUIModel(cfg TUIConfig, client *argus.FalkorClient, embedder argus.Embed
 	chatEngine := NewChatEngine(builder, llmProvider)
 
 	return TUIModel{
-		state:     stateIndexing,
-		config:    cfg,
-		client:    client,
-		embedder:  embedder,
-		focusChat: true,
-		spinner:   sp,
-		chat:      NewChatModel(chatEngine),
+		state:      stateIndexing,
+		config:     cfg,
+		client:     client,
+		embedder:   embedder,
+		focusChat:  true,
+		spinner:    sp,
+		chat:       NewChatModel(chatEngine),
 		components: NewComponentsModel(),
 	}
 }
@@ -174,6 +174,10 @@ func (m TUIModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		} else if msg.result != nil {
 			m.statusMsg = fmt.Sprintf("Indexed %d files, %d symbols, %d edges",
 				msg.result.FilesProcessed, msg.result.NodesCreated, msg.result.EdgesCreated)
+			// Embedding failures degrade to partial results — never hide them.
+			if n := len(msg.result.Errors); n > 0 {
+				m.statusMsg += fmt.Sprintf(" | ⚠ %d errors", n)
+			}
 		} else {
 			m.statusMsg = "Indexing failed: no result"
 		}

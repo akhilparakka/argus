@@ -74,6 +74,13 @@ func (e *Extractor) Extract(result *ParseResult) (*ExtractResult, error) {
 	type lineKey struct{ start, end int }
 	methodLines := make(map[lineKey]bool)
 
+	// Track ALL symbol ranges so lower-priority captures (constant/variable)
+	// don't shadow richer symbols matched over the same source range — e.g.
+	// JS `const handler = () => {...}` matches both the arrow-function
+	// pattern (function) and the const pattern (constant). Query order puts
+	// richer patterns first, so first-wins keeps the better node.
+	symbolRanges := make(map[lineKey]bool)
+
 	// First pass: collect all symbol and call captures
 	var pending []CodeNode
 	for {
@@ -107,6 +114,23 @@ func (e *Extractor) Extract(result *ParseResult) (*ExtractResult, error) {
 		// Try symbol extraction
 		node := e.capturedToNode(captures, result.Src, "", lang)
 		if node != nil {
+			// Guard: nameless symbols cannot be cited or searched — skip
+			// rather than pollute results with blank entries.
+			if strings.TrimSpace(node.Name) == "" {
+				continue
+			}
+			k := lineKey{node.StartLine, node.EndLine}
+			isLowPriority := node.Kind == "constant" || node.Kind == "variable"
+			if symbolRanges[k] {
+				// Range already claimed by an earlier (richer) capture;
+				// low-priority duplicates are dropped entirely, while
+				// function/method pairs keep the Rust impl dedup below.
+				if isLowPriority {
+					continue
+				}
+			} else {
+				symbolRanges[k] = true
+			}
 			if node.Kind == "method" {
 				methodLines[lineKey{node.StartLine, node.EndLine}] = true
 			}
@@ -136,8 +160,78 @@ func (e *Extractor) capturedToNode(captures map[string]*sitter.Node, src []byte,
 		return extractStruct(captures, src, filePath, lang)
 	case captures["interface"] != nil:
 		return extractInterface(captures, src, filePath, lang)
+	case captures["constant"] != nil:
+		return extractValueSymbol(captures, src, filePath, lang, "constant")
+	case captures["variable"] != nil:
+		return extractValueSymbol(captures, src, filePath, lang, "variable")
 	}
 	return nil
+}
+
+// extractValueSymbol handles const/var/static declarations. The declaration's
+// value expression becomes the Signature (truncated) so cards and citations
+// can show what the symbol IS, not just its name. Python constants must be
+// UPPER_SNAKE — module-level lowercase assignments are runtime code, not config.
+func extractValueSymbol(captures map[string]*sitter.Node, src []byte, filePath, lang string, kind string) *CodeNode {
+	nameNode := captures["name"]
+	valueNode := captures["value"]
+	declNode := captures[kind]
+
+	name := safeContent(nameNode, src)
+	if name == "" {
+		return nil
+	}
+	if kind == "constant" && lang == "python" && !isUpperSnake(name) {
+		return nil
+	}
+
+	sig := kind + " " + name
+	if v := safeContent(valueNode, src); v != "" {
+		v = strings.Join(strings.Fields(v), " ") // collapse whitespace/newlines
+		if len(v) > 100 {
+			v = v[:100] + "…"
+		}
+		sig += " = " + v
+	}
+
+	// Doc comments attach to the DECLARATION in Go (`// doc` above `const X`),
+	// not to individual specs inside a block — fall back one level so
+	// `const MaxIterations = 20` keeps its doc while block members don't
+	// inherit unrelated text.
+	doc := extractDocComment(declNode, src)
+	if doc == "" {
+		if outer := declNode.Parent(); outer != nil {
+			doc = extractDocComment(outer, src)
+		}
+	}
+
+	return &CodeNode{
+		Name:          name,
+		QualifiedName: name, // indexer qualifier expands this later
+		Kind:          kind,
+		FilePath:      filePath,
+		StartLine:     int(declNode.StartPoint().Row) + 1,
+		EndLine:       int(declNode.EndPoint().Row) + 1,
+		Signature:     sig,
+		Language:      lang,
+		IsExported:    isExportedForLang(name, lang),
+		DocComment:    doc,
+	}
+}
+
+// isUpperSnake reports whether s is SCREAMING_SNAKE_CASE: at least one
+// uppercase letter and NO lowercase letters (digits/underscores allowed).
+func isUpperSnake(s string) bool {
+	hasUpper := false
+	for _, r := range s {
+		if r >= 'a' && r <= 'z' {
+			return false // any lowercase disqualifies ("Max", "config")
+		}
+		if r >= 'A' && r <= 'Z' {
+			hasUpper = true
+		}
+	}
+	return hasUpper
 }
 
 // capturedToCall converts a captures map into a CallSite if it matches a call pattern.

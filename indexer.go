@@ -84,6 +84,11 @@ func NewIndexer(client *FalkorClient, embedder Embedder, workers int, opts ...In
 }
 
 // defaultIgnoreDirs are directories always skipped during indexing.
+// Note: plain "env" is deliberately NOT ignored — Go projects commonly have
+// internal/env or pkg/env packages, and skipping by bare name silently drops
+// them from the graph. Python virtualenvs are still covered via ".venv" and
+// "venv" plus gitignore-aware discovery; a content-signature check
+// (pyvenv.cfg) is future work if plain-"env" venv dirs become a problem.
 var defaultIgnoreDirs = map[string]bool{
 	".git":          true,
 	"vendor":        true,
@@ -96,7 +101,6 @@ var defaultIgnoreDirs = map[string]bool{
 	".nuxt":         true,
 	".venv":         true,
 	"venv":          true,
-	"env":           true,
 	".env":          true,
 	"site-packages": true,
 }
@@ -150,6 +154,9 @@ func (idx *Indexer) Index(ctx context.Context, req IndexRequest) (*IndexResult, 
 
 	var changedFiles []fileEntry
 	currentHashes := make(map[string]string)
+	// changedDirs tracks which component directories are affected this run,
+	// keyed canonically via componentDirKey. Drives selective LLM enrichment.
+	changedDirs := make(map[string]bool)
 	for _, f := range files {
 		hash, err := hashFile(f.Path)
 		if err != nil {
@@ -163,13 +170,15 @@ func (idx *Indexer) Index(ctx context.Context, req IndexRequest) (*IndexResult, 
 		if existingHashes[relPath] == hash {
 			continue // unchanged, skip
 		}
+		changedDirs[componentDirKey(relPath, req.Path)] = true
 		changedFiles = append(changedFiles, f)
 	}
 
 	// 4. Delete stale nodes for changed/deleted files
 	for relPath := range existingHashes {
 		if _, exists := currentHashes[relPath]; !exists {
-			// File was deleted
+			// File was deleted — its component dir is affected too.
+			changedDirs[componentDirKey(relPath, req.Path)] = true
 			if err := idx.client.DeleteCodeByFile(ctx, relPath); err != nil {
 				result.Errors = append(result.Errors, fmt.Errorf("delete stale %s: %w", relPath, err))
 			}
@@ -314,15 +323,26 @@ func (idx *Indexer) Index(ctx context.Context, req IndexRequest) (*IndexResult, 
 			texts[i] = describeForEmbedding(sym)
 		}
 
-		embeddings, err := embedParallel(ctx, idx.embedder, texts, 4)
-		if err != nil {
-			result.Errors = append(result.Errors, fmt.Errorf("embed: %w", err))
-		} else if len(embeddings) != len(allSymbols) {
-			result.Errors = append(result.Errors, fmt.Errorf("embed: expected %d embeddings, got %d", len(allSymbols), len(embeddings)))
-		} else {
-			for i, emb := range embeddings {
-				allSymbols[i].Embedding = emb
+		vecs, embedErrs := embedAll(ctx, idx.embedder, texts, 0)
+		failed := 0
+		var firstErr error
+		for i, eerr := range embedErrs {
+			if eerr != nil {
+				failed++
+				if firstErr == nil {
+					firstErr = eerr
+				}
+				continue
 			}
+			allSymbols[i].Embedding = vecs[i]
+		}
+		// Partial failure is recorded and logged but never discards the
+		// successful majority — all-or-nothing cost us full runs' embeddings.
+		if failed > 0 {
+			result.Errors = append(result.Errors,
+				fmt.Errorf("embed: %d/%d symbols failed (%w)", failed, len(texts), firstErr))
+			idx.logger.Warn("partial embedding failure",
+				"failed", failed, "total", len(texts), "error", firstErr)
 		}
 	}
 
@@ -446,23 +466,14 @@ func (idx *Indexer) Index(ctx context.Context, req IndexRequest) (*IndexResult, 
 		} else {
 			result.NodesCreated += len(compUIDs)
 
-			// Build PART_OF edges: symbol → component
+			// Build PART_OF edges: symbol → component, matched via the
+			// canonical directory key (relative slashed dir; absolute
+			// slashed root for root-level files — matching DetectComponents).
 			var partOfEdges []CodeEdge
 			for ci, comp := range components {
-				compDir := filepath.ToSlash(comp.FilePath)
-				if filepath.IsAbs(compDir) {
-					compDir = filepath.ToSlash(filepath.Clean(comp.FilePath))
-				}
+				ckey := compKey(comp.FilePath)
 				for _, ef := range extracted {
-					relDir := filepath.ToSlash(filepath.Dir(ef.relPath))
-					if relDir == "." {
-						relDir = filepath.ToSlash(filepath.Clean(req.Path))
-					}
-					symDir := relDir
-					if filepath.IsAbs(compDir) && !filepath.IsAbs(symDir) {
-						symDir = filepath.ToSlash(filepath.Join(req.Path, symDir))
-					}
-					if compDir != symDir {
+					if componentDirKey(ef.relPath, req.Path) != ckey {
 						continue
 					}
 					for _, sym := range ef.result.Symbols {
@@ -490,49 +501,113 @@ func (idx *Indexer) Index(ctx context.Context, req IndexRequest) (*IndexResult, 
 	idx.logger.Info("phase 8: component detection + storage done",
 		"components", len(components), "elapsed", time.Since(start))
 
-	// 9. LLM enrichment — generate human-readable names, roles, descriptions
+	// 8b. Remove ghost components left behind by deletions. File deletion
+	// cascades to symbols but never touches directory-keyed component nodes,
+	// so components whose last file vanished linger childless forever.
+	// Runs unconditionally (even when this run detected no components) so
+	// parse-failure runs still clean up.
+	if deleted, err := idx.client.DeleteOrphanComponents(ctx); err != nil {
+		result.Errors = append(result.Errors, fmt.Errorf("delete orphan components: %w", err))
+	} else if deleted > 0 {
+		idx.logger.Info("removed orphaned components", "count", deleted)
+	}
+
+	// 9. LLM enrichment — generate human-readable names, roles, descriptions.
+	// Only components whose directories saw changes this run are enriched
+	// (selective: token cost scales with change size, not project size).
+	// Symbol summaries come from the graph — the current full symbol list —
+	// not the in-memory extracted slice, which only covers changed files.
 	if idx.provider != nil && len(components) > 0 {
-		idx.logger.Info("phase 9: LLM enrichment starting", "components", len(components))
-		symbolSummaries := buildComponentSummaries(extracted, req.Path)
-		enrichments, err := EnrichComponents(ctx, idx.provider, components, symbolSummaries)
-		if err != nil {
-			idx.logger.Warn("component enrichment failed, keeping path names", "error", err)
-		} else {
-			for _, comp := range components {
-				if e, ok := enrichments[comp.FilePath]; ok {
-					if err := idx.client.UpdateComponentMeta(ctx, comp.QualifiedName, e.Name, e.Role, e.Description); err != nil {
-						idx.logger.Warn("update component meta failed", "component", comp.Name, "error", err)
-					}
-				}
+		var affected []CodeNode
+		for i := range components {
+			if changedDirs[compKey(components[i].FilePath)] {
+				affected = append(affected, components[i])
 			}
-			idx.logger.Info("phase 9: LLM enrichment done", "enriched", len(enrichments), "elapsed", time.Since(start))
 		}
 
-		// 10. Embed enriched components so they surface in semantic search.
-		if len(enrichments) > 0 {
-			idx.logger.Info("phase 10: embedding enriched components", "components", len(components))
-			for i := range components {
-				if e, ok := enrichments[components[i].FilePath]; ok {
-					components[i].Name = e.Name
-					components[i].Role = e.Role
-					components[i].DocComment = e.Description
-				}
-			}
-			texts := make([]string, len(components))
-			for i := range components {
-				texts[i] = describeForEmbedding(&components[i])
-			}
-			embeddings, err := embedParallel(ctx, idx.embedder, texts, 4)
+		switch {
+		case len(affected) == 0:
+			idx.logger.Info("phase 9: no affected components, skipping enrichment")
+		default:
+			idx.logger.Info("phase 9: LLM enrichment starting",
+				"components_total", len(components), "components_affected", len(affected))
+
+			summaries, err := idx.client.GetComponentsSymbolSummaries(ctx)
 			if err != nil {
-				idx.logger.Warn("component embedding failed", "error", err)
-			} else if len(embeddings) == len(components) {
-				for i := range components {
-					components[i].Embedding = embeddings[i]
+				idx.logger.Warn("component enrichment skipped: could not read current symbol lists", "error", err)
+			} else if enrichments, err := EnrichComponents(ctx, idx.provider, affected, summaries); err != nil {
+				idx.logger.Warn("component enrichment failed, keeping path names", "error", err)
+			} else {
+				// Name dedup: LLMs happily give two directories the same
+				// friendly name (observed: "HTTP API Server" ×2), which
+				// breaks card identity and makes scope-by-name ambiguous.
+				// First component keeps the generated name; later collisions
+				// get a directory hint appended, then a numeric suffix.
+				seen := make(map[string]bool, len(affected))
+				for i := range affected {
+					e, ok := enrichments[affected[i].FilePath]
+					if !ok {
+						continue // unenriched comps keep unique path names — no collision source
+					}
+					name := uniqueComponentName(seen, e.Name, filepath.Base(compKey(affected[i].FilePath)))
+					e.Name = name
+
+					// UpdateComponentMeta matches on file_path (stable natural
+					// key) so renames can never hijack a sibling node that
+					// received the same name earlier in this loop. Then
+					// mirror ALL enrichment fields onto our copy — phase 10
+					// re-batches these structs and ON MATCH SET overwrites
+					// name/role/description with whatever is here.
+					if err := idx.client.UpdateComponentMeta(ctx, affected[i].FilePath, name, e.Role, e.Description); err != nil {
+						idx.logger.Warn("update component meta failed", "component", affected[i].Name, "error", err)
+						continue
+					}
+					affected[i].Name = name
+					affected[i].Role = e.Role
+					affected[i].DocComment = e.Description
+					affected[i].QualifiedName = "component:" + name
 				}
-				if _, err := idx.client.UpsertCodeNodeBatch(ctx, components); err != nil {
-					idx.logger.Warn("component embedding update failed", "error", err)
-				} else {
-					idx.logger.Info("phase 10: component embedding done", "embedded", len(components), "elapsed", time.Since(start))
+				idx.logger.Info("phase 9: LLM enrichment done", "enriched", len(enrichments), "elapsed", time.Since(start))
+
+				// 10. Embed newly enriched components so they surface in
+				// semantic search. Only affected components are embedded.
+				var embedded []CodeNode
+				for i := range affected {
+					if _, ok := enrichments[affected[i].FilePath]; ok {
+						embedded = append(embedded, affected[i])
+					}
+				}
+				if len(embedded) > 0 {
+					idx.logger.Info("phase 10: embedding enriched components", "count", len(embedded))
+					texts := make([]string, len(embedded))
+					for i := range embedded {
+						texts[i] = describeForEmbedding(&embedded[i])
+					}
+					vecs, embedErrs := embedAll(ctx, idx.embedder, texts, 0)
+					ready := make([]CodeNode, 0, len(embedded))
+					var firstErr error
+					for i := range embedded {
+						if embedErrs[i] != nil {
+							if firstErr == nil {
+								firstErr = embedErrs[i]
+							}
+							continue
+						}
+						embedded[i].Embedding = vecs[i]
+						ready = append(ready, embedded[i])
+					}
+					if skipped := len(embedded) - len(ready); skipped > 0 {
+						idx.logger.Warn("partial component embedding failure",
+							"skipped", skipped, "error", firstErr)
+					}
+					if len(ready) > 0 {
+						if _, err := idx.client.UpsertCodeNodeBatch(ctx, ready); err != nil {
+							idx.logger.Warn("component embedding update failed", "error", err)
+						} else {
+							idx.logger.Info("phase 10: component embedding done",
+								"embedded", len(ready), "elapsed", time.Since(start))
+						}
+					}
 				}
 			}
 		}
@@ -547,27 +622,47 @@ func (idx *Indexer) Index(ctx context.Context, req IndexRequest) (*IndexResult, 
 	return result, nil
 }
 
-// buildComponentSummaries groups symbol descriptions by directory for the LLM prompt.
-// Keys are directory paths matching CodeNode.FilePath from DetectComponents.
-func buildComponentSummaries(extracted []extractedFile, rootPath string) map[string][]string {
-	summaries := make(map[string][]string)
-	for _, ef := range extracted {
-		dir := filepath.Dir(ef.relPath)
-		if dir == "" || dir == "." {
-			dir = rootPath
-		}
-		for _, sym := range ef.result.Symbols {
-			if sym.Kind == "file" || sym.Kind == "component" {
-				continue
-			}
-			desc := fmt.Sprintf("%s %s", sym.Kind, sym.Name)
-			if sym.Signature != "" {
-				desc += " " + sym.Signature
-			}
-			summaries[dir] = append(summaries[dir], desc)
+// uniqueComponentName returns `want`, or a deterministic collision-free
+// variant: first fallback is "want (dirHint)", then "want (2)", "want (3)"…
+// seen is mutated to claim the returned name.
+func uniqueComponentName(seen map[string]bool, want, dirHint string) string {
+	if !seen[want] {
+		seen[want] = true
+		return want
+	}
+	if dirHint != "" {
+		if candidate := want + " (" + dirHint + ")"; !seen[candidate] {
+			seen[candidate] = true
+			return candidate
 		}
 	}
-	return summaries
+	for i := 2; ; i++ {
+		candidate := fmt.Sprintf("%s (%d)", want, i)
+		if !seen[candidate] {
+			seen[candidate] = true
+			return candidate
+		}
+	}
+}
+
+// componentDirKey maps a workspace-relative file path to the canonical key
+// used for component FilePath matching: the slashed parent directory, or the
+// absolute (slashed) request root for root-level files. This mirrors how
+// DetectComponents assigns FilePath — relative dir normally, absolute root
+// when symbols sit at the repository root.
+func componentDirKey(relFilePath, reqPath string) string {
+	dir := filepath.ToSlash(filepath.Dir(relFilePath))
+	if dir == "." || dir == "" {
+		return filepath.ToSlash(filepath.Clean(reqPath))
+	}
+	return dir
+}
+
+// compKey normalizes a ComponentNode.FilePath for comparison against keys
+// produced by componentDirKey (DetectComponents stores either a relative
+// slashed directory or the absolute request root).
+func compKey(p string) string {
+	return filepath.ToSlash(filepath.Clean(p))
 }
 
 // discoverRoots finds the module/package root for each language found in the project.
@@ -782,14 +877,20 @@ func isTestFile(name string) bool {
 	return false
 }
 
-// hashFile computes SHA-256 hash of a file.
+// hashFile computes the SHA-256 of a file, streaming so arbitrarily large
+// files never load fully into memory.
 func hashFile(path string) (string, error) {
-	data, err := os.ReadFile(path)
+	f, err := os.Open(path)
 	if err != nil {
 		return "", err
 	}
-	sum := sha256.Sum256(data)
-	return hex.EncodeToString(sum[:]), nil
+	defer f.Close()
+
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
 // buildImportPath constructs the import path for a file within a project.
@@ -862,56 +963,53 @@ func describeForEmbedding(sym *CodeNode) string {
 	return strings.Join(parts, " ")
 }
 
-// embedParallel splits texts across multiple goroutines for concurrent embedding.
-func embedParallel(ctx context.Context, embedder Embedder, texts []string, workers int) ([][]float32, error) {
-	if workers <= 1 || len(texts) < workers*2 {
-		return embedder.Embed(ctx, texts)
+// embedAll computes embeddings for every text, chunking client-side and
+// processing chunks SEQUENTIALLY. TEI on CPU serves requests serially, so
+// firing concurrent POSTs adds zero throughput — requests queue server-side
+// and blow the HTTP client timeout while waiting (this exact failure wiped
+// an entire run's embeddings). Each chunk is retried once; a finally-failed
+// chunk degrades to "no embedding" for just its texts and is reported via
+// the returned errs slice, never discarding successful chunks' work.
+// Returns one vector OR one error per input index.
+func embedAll(ctx context.Context, embedder Embedder, texts []string, batchSize int) ([][]float32, []error) {
+	vecs := make([][]float32, len(texts))
+	errs := make([]error, len(texts))
+	if batchSize <= 0 {
+		batchSize = 32
 	}
 
-	chunkSize := (len(texts) + workers - 1) / workers
+	for start := 0; start < len(texts); start += batchSize {
+		end := min(start+batchSize, len(texts))
+		chunk := texts[start:end]
 
-	type embedResult struct {
-		idx        int
-		embeddings [][]float32
-		err        error
-	}
-
-	ch := make(chan embedResult, workers)
-	chunks := 0
-
-	for i := 0; i < len(texts); i += chunkSize {
-		end := i + chunkSize
-		if end > len(texts) {
-			end = len(texts)
+		var embs [][]float32
+		var err error
+		for attempt := 0; attempt < 2; attempt++ {
+			if attempt > 0 {
+				select {
+				case <-time.After(750 * time.Millisecond):
+				case <-ctx.Done():
+				}
+				if ctx.Err() != nil {
+					break
+				}
+			}
+			embs, err = embedder.Embed(ctx, chunk)
+			if err == nil {
+				break
+			}
 		}
-		chunkIdx := chunks
-		chunk := texts[i:end]
-		chunks++
-		go func() {
-			embs, err := embedder.Embed(ctx, chunk)
-			ch <- embedResult{idx: chunkIdx, embeddings: embs, err: err}
-		}()
-	}
 
-	ordered := make([][]float32, len(texts))
-	var firstErr error
-
-	for i := 0; i < chunks; i++ {
-		r := <-ch
-		if r.err != nil {
-			if firstErr == nil {
-				firstErr = r.err
+		if err != nil || len(embs) != len(chunk) {
+			wrapped := fmt.Errorf("embed texts %d-%d: %w", start, end-1, err)
+			for i := start; i < end; i++ {
+				errs[i] = wrapped
 			}
 			continue
 		}
-		offset := r.idx * chunkSize
-		copy(ordered[offset:], r.embeddings)
+		copy(vecs[start:end], embs)
 	}
-
-	if firstErr != nil {
-		return nil, firstErr
-	}
-	return ordered, nil
+	return vecs, errs
 }
 
 // resolveCallEdges resolves call sites to CALLS edges using name-based lookup.

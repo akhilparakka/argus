@@ -33,20 +33,27 @@ type Config struct {
 	CallGraphDepth int // BFS expansion depth (default 2)
 	ResultCap      int // Final result cap (default 30)
 
-	// Optional logger for indexer diagnostics
+	// Optional logger for indexer and retrieval diagnostics.
+	// If nil, both run silent.
 	Logger *slog.Logger
 }
 
 // Engine is the fully wired Argus engine with indexing, retrieval, and chat.
 type Engine struct {
-	Client   *FalkorClient
-	Embedder Embedder
-	Indexer  *Indexer
-	Config   Config
+	Client      *FalkorClient
+	Embedder    Embedder
+	Indexer     *Indexer
+	builder     *CodeContextBuilder // hoisted: one builder, not one per Ask
+	llmProvider LLMProvider         // nil unless Config.LLMBaseURL is set
+	Config      Config
 }
 
 // New creates a fully wired Engine from the given Config.
-// It connects to FalkorDB, creates an auto-detect TEI embedder, and builds an indexer.
+//
+// Construction order matters: the TEI embedder is created first so its
+// auto-detected embedding dimension can size the FalkorDB vector index.
+// Creating the client first would hardcode the dimension and break every
+// embedding write against non-768 TEI models (e.g. bge-m3).
 func New(cfg Config) (*Engine, error) {
 	if cfg.FalkorDBAddr == "" {
 		return nil, fmt.Errorf("argus.Config.FalkorDBAddr is required")
@@ -61,22 +68,24 @@ func New(cfg Config) (*Engine, error) {
 		cfg.Workers = 8
 	}
 
-	client, err := NewFalkorClient(cfg.FalkorDBAddr, cfg.GraphName)
-	if err != nil {
-		return nil, fmt.Errorf("connect to FalkorDB: %w", err)
-	}
-
 	embedder, err := NewTEIEmbedderAuto(cfg.TEIURL)
 	if err != nil {
 		return nil, fmt.Errorf("create TEI embedder: %w", err)
+	}
+
+	client, err := NewFalkorClientDim(cfg.FalkorDBAddr, cfg.GraphName, embedder.Dimension())
+	if err != nil {
+		return nil, fmt.Errorf("connect to FalkorDB: %w", err)
 	}
 
 	var idxOpts []IndexerOption
 	if cfg.Logger != nil {
 		idxOpts = append(idxOpts, WithLogger(cfg.Logger))
 	}
+
+	var llmProvider LLMProvider
 	if cfg.LLMBaseURL != "" {
-		llmProvider := NewOllamaProvider(cfg.LLMBaseURL, cfg.LLMModel, cfg.LLMAPIKey)
+		llmProvider = NewOllamaProvider(cfg.LLMBaseURL, cfg.LLMModel, cfg.LLMAPIKey)
 		idxOpts = append(idxOpts, WithProvider(llmProvider))
 	}
 
@@ -85,11 +94,19 @@ func New(cfg Config) (*Engine, error) {
 		return nil, fmt.Errorf("create indexer: %w", err)
 	}
 
+	var builderOpts []BuilderOption
+	if cfg.Logger != nil {
+		builderOpts = append(builderOpts, WithBuilderLogger(cfg.Logger))
+	}
+	builder := NewCodeContextBuilder(client, embedder, cfg.RerankURL, cfg.RerankToken, builderOpts...)
+
 	return &Engine{
-		Client:   client,
-		Embedder: embedder,
-		Indexer:  indexer,
-		Config:   cfg,
+		Client:      client,
+		Embedder:    embedder,
+		Indexer:     indexer,
+		builder:     builder,
+		llmProvider: llmProvider,
+		Config:      cfg,
 	}, nil
 }
 
@@ -113,18 +130,22 @@ func (e *Engine) Close() error {
 // CodeChatResult is the output of a single code-chat query.
 type CodeChatResult struct {
 	Query   string
-	Context string    // raw context sent to the LLM
-	Answer  string    // LLM-synthesized answer (or context if no LLM)
+	Context string // raw context sent to the LLM
+	Answer  string // LLM-synthesized answer (or context if no LLM)
 	Sources []CodeNode
 	Error   string
+
+	// ScopeResolved is false when a ComponentScope was requested but matched
+	// no component in the graph (stale name after re-enrichment, typo, or
+	// removed directory). Results are then empty for that reason — UIs should
+	// refresh their component list instead of showing "not enough context".
+	ScopeResolved bool
 }
 
 // Ask runs the code retrieval pipeline and optionally calls the LLM to synthesize an answer.
 // If no LLM is configured, it returns the raw formatted context as the answer.
 // An optional ComponentScope restricts retrieval to symbols belonging to the named component.
 func (e *Engine) Ask(ctx context.Context, query string, scope ...*ComponentScope) (CodeChatResult, error) {
-	builder := NewCodeContextBuilder(e.Client, e.Embedder, e.Config.RerankURL, e.Config.RerankToken)
-
 	params := CodeContextBuilderParams{
 		Query: query,
 	}
@@ -132,29 +153,29 @@ func (e *Engine) Ask(ctx context.Context, query string, scope ...*ComponentScope
 		params.Scope = scope[0]
 	}
 
-	ctxResult, err := builder.Build(ctx, params)
+	ctxResult, err := e.builder.Build(ctx, params)
 	if err != nil {
 		return CodeChatResult{}, fmt.Errorf("retrieval: %w", err)
 	}
 
 	result := CodeChatResult{
-		Query:   query,
-		Context: ctxResult.Content,
-		Sources: ctxResult.Nodes,
+		Query:         query,
+		Context:       ctxResult.Content,
+		Sources:       ctxResult.Nodes,
+		ScopeResolved: ctxResult.ScopeResolved,
 	}
 
-	if e.Config.LLMBaseURL == "" {
+	if e.llmProvider == nil {
 		result.Answer = ctxResult.Content
 		return result, nil
 	}
 
-	llmProvider := NewOllamaProvider(e.Config.LLMBaseURL, e.Config.LLMModel, e.Config.LLMAPIKey)
 	userMsg := fmt.Sprintf("%s\n\n---\n\nUser question: %s", ctxResult.Content, query)
 
 	temp := float64(0.3)
-	stream, err := llmProvider.Stream(ctx, LLMParams{
+	stream, err := e.llmProvider.Stream(ctx, LLMParams{
 		Messages: []LLMMessage{
-			{Role: "system", Content: codeChatSystemPrompt},
+			{Role: "system", Content: CodeChatSystemPrompt},
 			{Role: "user", Content: userMsg},
 		},
 		Temperature: &temp,
@@ -177,7 +198,10 @@ func (e *Engine) Ask(ctx context.Context, query string, scope ...*ComponentScope
 	return result, nil
 }
 
-const codeChatSystemPrompt = `You are a Code Intelligence assistant. Answer questions about the codebase using ONLY the provided CODE CONTEXT.
+// CodeChatSystemPrompt instructs the synthesis LLM to answer strictly from
+// retrieved code context. Exported so downstream chat implementations
+// (TUI, Terminalator) share one prompt instead of drifting copies.
+const CodeChatSystemPrompt = `You are a Code Intelligence assistant. Answer questions about the codebase using ONLY the provided CODE CONTEXT.
 
 Rules:
 - Be concise. Prefer short answers over long explanations.

@@ -21,6 +21,16 @@
       parameters: (formal_parameters) @params
       body: (_) @body))) @function
 
+; ── Constants (non-function values) ───────────────────────────────────
+; const MAX_RETRIES = 3;
+; Overlaps with the arrow-function patterns above are resolved in the
+; extractor: the richer function capture wins, the constant is dropped.
+(lexical_declaration
+  "const"
+  (variable_declarator
+    name: (identifier) @name
+    value: (_)? @value)) @constant
+
 ; ── Class declarations ─────────────────────────────────────────────────
 ; Named class declarations.
 (class_declaration

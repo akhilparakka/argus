@@ -36,22 +36,23 @@ func main() {
 		}
 	}
 
-	// Connect to FalkorDB (constant from docker-compose)
-	client, err := argus.NewFalkorClient(DefaultFalkorDBAddr, DefaultGraphName)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "failed to connect to FalkorDB at %s: %v\n", DefaultFalkorDBAddr, err)
-		fmt.Fprintln(os.Stderr, "\nHint: Is docker compose running? Try: docker compose up -d")
-		os.Exit(1)
-	}
-	defer client.Close()
-
-	// Create embedder — auto-detect dimension from TEI (constant from docker-compose)
+	// Create embedder FIRST — auto-detect dimension from TEI (constant from
+	// docker-compose). The FalkorDB vector index must match this dimension.
 	embedder, err := argus.NewTEIEmbedderAuto(DefaultTEIURL)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "failed to create embedder: %v\n", err)
 		fmt.Fprintln(os.Stderr, "\nHint: Is the TEI container running? Try: docker compose up -d")
 		os.Exit(1)
 	}
+
+	// Connect to FalkorDB (constant from docker-compose), sized to the embedder.
+	client, err := argus.NewFalkorClientDim(DefaultFalkorDBAddr, DefaultGraphName, embedder.Dimension())
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "failed to connect to FalkorDB at %s: %v\n", DefaultFalkorDBAddr, err)
+		fmt.Fprintln(os.Stderr, "\nHint: Is docker compose running? Try: docker compose up -d")
+		os.Exit(1)
+	}
+	defer client.Close()
 
 	// Launch TUI — services are constants, only LLM + codebase are user config
 	tuiCfg := ui.TUIConfig{

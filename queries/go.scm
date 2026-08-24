@@ -6,12 +6,9 @@
   result: (_)? @return
   body: (block) @body) @function
 
-; Anonymous function literals (func() { ... }).
-; These have no name, so they map to the function capture with an empty name.
-(func_literal
-  parameters: (parameter_list) @params
-  result: (_)? @return
-  body: (block) @body) @function
+; Anonymous function literals are deliberately NOT captured: they have no
+; name to cite, and closures assigned to variables surface through the
+; variable pattern below with a proper identity.
 
 ; ── Methods ────────────────────────────────────────────────────────────
 ; Method declarations with a receiver.
@@ -35,6 +32,26 @@
   (type_spec
     name: (type_identifier) @name
     type: (interface_type) @body)) @interface
+
+; ── Constants ──────────────────────────────────────────────────────────
+; PACKAGE-LEVEL const declarations only (anchored to source_file) —
+; function-local consts are runtime detail, not configuration surface.
+; Each spec is captured individually so siblings get distinct ranges.
+(source_file
+  (const_declaration
+    (const_spec
+      name: (identifier) @name
+      value: (_)? @value) @constant))
+
+; ── Variables ──────────────────────────────────────────────────────────
+; Package-level vars: config maps, sentinels, closure assignments.
+; var PMPhaseToolMap = map[string][]string{"plan": {"view"}}
+; var handler = func(w io.Writer) { ... }
+(source_file
+  (var_declaration
+    (var_spec
+      name: (identifier) @name
+      value: (_)? @value) @variable))
 
 ; ── Function calls (bare) ──────────────────────────────────────────────
 ; Direct function call: foo()

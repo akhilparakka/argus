@@ -120,12 +120,12 @@ func TestBuildScopedComponentSummary_NilFocus(t *testing.T) {
 
 func TestBuildScopedComponentSummary_Full(t *testing.T) {
 	focus := &ComponentNode{
-		Name:       "Auth",
-		Role:       "Authentication",
+		Name:        "Auth",
+		Role:        "Authentication",
 		Description: "Handles user authentication and session management",
-		FileCount:  15,
-		Downstream: []string{"DB", "Cache"},
-		Upstream:   []string{"API"},
+		FileCount:   15,
+		Downstream:  []string{"DB", "Cache"},
+		Upstream:    []string{"API"},
 	}
 	deps := []ComponentNode{
 		{Name: "DB"},

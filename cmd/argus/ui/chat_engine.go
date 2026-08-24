@@ -8,14 +8,6 @@ import (
 	argus "github.com/akhilparakka/argus"
 )
 
-const codeChatSystemPrompt = `You are a Code Intelligence assistant. Answer questions about the codebase using ONLY the provided CODE CONTEXT.
-
-Rules:
-- Be concise. Prefer short answers over long explanations.
-- Cite file paths and line numbers when available.
-- If the context doesn't contain enough information to answer, say "Not enough context to answer" and stop.
-- Do not speculate, infer, or fabricate information not present in the context.`
-
 // ChatEngine runs the full code-chat pipeline: retrieve context → ask LLM → return answer.
 type ChatEngine struct {
 	builder  *argus.CodeContextBuilder
@@ -70,7 +62,7 @@ func (e *ChatEngine) Ask(ctx context.Context, query string, scope *argus.Compone
 	temp := float64(0.3)
 	stream, err := e.provider.Stream(ctx, argus.LLMParams{
 		Messages: []argus.LLMMessage{
-			{Role: "system", Content: codeChatSystemPrompt},
+			{Role: "system", Content: argus.CodeChatSystemPrompt},
 			{Role: "user", Content: userMsg},
 		},
 		Temperature: &temp,

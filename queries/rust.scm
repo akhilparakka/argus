@@ -6,10 +6,17 @@
   return_type: (_)? @return
   body: (block) @body) @function
 
-; Closure expressions: |x| x + 1  or  |x| { x + 1 }
-(closure_expression
-  parameters: (closure_parameters) @params
-  body: (_) @body) @function
+; Closure expressions are deliberately NOT captured (no name to cite);
+; closures bound via statics surface through the static pattern below.
+
+; ── Constants / Statics ────────────────────────────────────────────────
+; const MAX: usize = 10;
+(const_item
+  name: (identifier) @name) @constant
+
+; static NAME: Type = ...;  — folded into the constant kind
+(static_item
+  name: (identifier) @name) @constant
 
 ; ── Struct methods (inside impl blocks) ───────────────────────────────
 (impl_item

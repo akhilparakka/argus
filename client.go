@@ -9,11 +9,16 @@ import (
 	falkordb "github.com/FalkorDB/falkordb-go/v2"
 )
 
+// DefaultVectorDimension is the fallback embedding dimension used when the
+// caller does not specify one. It matches the BAAI/bge-base-en-v1.5 TEI model.
+const DefaultVectorDimension = 768
+
 // FalkorClient manages a connection to FalkorDB for code intelligence operations.
 type FalkorClient struct {
 	db    *falkordb.FalkorDB
 	graph *falkordb.Graph
 	name  string
+	dim   int // vector index dimension; must match the embedder's output
 }
 
 // PingFalkorDB verifies that a FalkorDB instance is reachable at addr.
@@ -47,16 +52,29 @@ func PingFalkorDB(addr string) error {
 	return nil
 }
 
-// NewFalkorClient creates a new client connected to the given FalkorDB instance.
-// It creates the graph if it doesn't exist and sets up indexes.
+// NewFalkorClient creates a new client connected to the given FalkorDB instance
+// with the default vector dimension (768). Use NewFalkorClientDim when the
+// embedder produces a different dimension, or the vector index will reject
+// every embedding write.
 func NewFalkorClient(addr, graphName string) (*FalkorClient, error) {
+	return NewFalkorClientDim(addr, graphName, DefaultVectorDimension)
+}
+
+// NewFalkorClientDim creates a client whose :Code vector index matches dim.
+// The dimension MUST equal the embedder's Dimension() — TEI models vary
+// (bge-base=768, bge-m3=1024, ...) and a mismatch fails all embedding writes.
+func NewFalkorClientDim(addr, graphName string, dim int) (*FalkorClient, error) {
+	if dim <= 0 {
+		return nil, fmt.Errorf("NewFalkorClientDim: dimension must be > 0, got %d", dim)
+	}
+
 	db, err := falkordb.FalkorDBNew(&falkordb.ConnectionOption{Addr: addr})
 	if err != nil {
 		return nil, ErrFalkorDBUnavailable{Addr: addr, Err: err}
 	}
 
 	g := db.SelectGraph(graphName)
-	c := &FalkorClient{db: db, graph: g, name: graphName}
+	c := &FalkorClient{db: db, graph: g, name: graphName, dim: dim}
 
 	if err := c.Schema(); err != nil {
 		return nil, ErrFalkorDBUnavailable{Addr: addr, Err: err}
@@ -90,9 +108,10 @@ func (c *FalkorClient) Schema() error {
 		"CREATE INDEX FOR (c:Code) ON (c.indexed_at)",
 		"CREATE INDEX FOR (c:Code) ON (c.role)",
 
-		// Vector index for semantic search (768-dim, cosine)
-		`CREATE VECTOR INDEX FOR (c:Code) ON (c.code_embedding)
-			 OPTIONS {dimension:768, similarityFunction:'cosine'}`,
+		// Vector index for semantic search (cosine). Dimension must match
+		// the embedder configured alongside this client.
+		fmt.Sprintf(`CREATE VECTOR INDEX FOR (c:Code) ON (c.code_embedding)
+			 OPTIONS {dimension:%d, similarityFunction:'cosine'}`, c.dim),
 
 		// Full-text composite index for BM25 search (single call — separate calls overwrite each other)
 		"CALL db.idx.fulltext.createNodeIndex('Code', 'name', 'qualified_name', 'signature', 'doc_comment')",
@@ -110,8 +129,10 @@ func (c *FalkorClient) Schema() error {
 }
 
 // UpsertCodeNode creates or updates a :Code node using its natural key.
+// Nodes with an empty Embedding are stored without the code_embedding
+// property (Cypher NULL assignment removes the attribute).
 func (c *FalkorClient) UpsertCodeNode(_ context.Context, node CodeNode) (string, error) {
-	vecLiteral := formatVecf32(node.Embedding)
+	vecLiteral := vecf32OrNull(node.Embedding)
 
 	query := fmt.Sprintf(`
 		MERGE (c:Code {
@@ -230,10 +251,36 @@ func (c *FalkorClient) GetFileHashes(_ context.Context) (map[string]string, erro
 	return hashes, nil
 }
 
+// scopeOverfetchK returns how many candidates to pull from the vector/fulltext
+// index before applying a component-scope filter. The index cannot pre-filter
+// by scope, so with K == limit a small component's symbols can fall entirely
+// outside the global top-K and produce zero scoped results (post-filter
+// starvation). Over-fetching gives the subsequent filter real material to work
+// with; the caller still receives at most `limit` results.
+func scopeOverfetchK(limit int) int {
+	k := limit * 10
+	if k < 100 {
+		k = 100
+	}
+	if k > 1000 {
+		k = 1000
+	}
+	return k
+}
+
 // SearchCodeSemantic performs vector similarity search over :Code nodes.
+// When scopeComponentNames is non-empty, results are restricted to symbols
+// with PART_OF edges into those components. Scope filtering happens AFTER
+// the ANN query (FalkorDB cannot pre-filter vector search), so scoped calls
+// over-fetch internally — see scopeOverfetchK.
 func (c *FalkorClient) SearchCodeSemantic(_ context.Context, embedding []float64, kind string, scopeComponentNames []string, limit int) ([]CodeNode, error) {
 	if limit <= 0 {
 		return nil, fmt.Errorf("SearchCodeSemantic: limit must be > 0, got %d", limit)
+	}
+
+	fetchK := limit
+	if len(scopeComponentNames) > 0 {
+		fetchK = scopeOverfetchK(limit)
 	}
 
 	vec32 := toFloat32Slice(embedding)
@@ -247,7 +294,7 @@ func (c *FalkorClient) SearchCodeSemantic(_ context.Context, embedding []float64
 		params["kind"] = kind
 	}
 
-	// Add component scope filter if specified
+	// Add component scope filter if specified.
 	scopeWith := ""
 	if len(scopeComponentNames) > 0 {
 		// Use WITH + MATCH pattern for RedisGraph compatibility
@@ -275,8 +322,9 @@ func (c *FalkorClient) SearchCodeSemantic(_ context.Context, embedding []float64
 		       c.signature AS signature,
 		       c.doc_comment AS doc_comment,
 		       score
+		ORDER BY score DESC
 		LIMIT %d
-	`, limit, vecLiteral, kindFilter, scopeWith, limit)
+	`, fetchK, vecLiteral, kindFilter, scopeWith, limit)
 
 	result, err := c.graph.Query(query, params, nil)
 	if err != nil {
@@ -295,6 +343,9 @@ func (c *FalkorClient) SearchCodeSemantic(_ context.Context, embedding []float64
 }
 
 // SearchCodeBM25 performs full-text search over :Code node names.
+// Unlike the ANN path, the fulltext yield is not candidate-capped, so every
+// text match flows through the scope filter before ordering — scoped BM25
+// has no starvation problem and needs no over-fetch.
 func (c *FalkorClient) SearchCodeBM25(_ context.Context, queryText, kind string, scopeComponentNames []string, limit int) ([]CodeNode, error) {
 	if limit <= 0 {
 		return nil, fmt.Errorf("SearchCodeBM25: limit must be > 0, got %d", limit)
@@ -333,6 +384,7 @@ func (c *FalkorClient) SearchCodeBM25(_ context.Context, queryText, kind string,
 		       c.signature AS signature,
 		       c.doc_comment AS doc_comment,
 		       score AS bm25_score
+		ORDER BY bm25_score DESC
 		LIMIT %d
 	`, kindFilter, scopeWith, limit)
 
@@ -497,22 +549,87 @@ func (c *FalkorClient) GetComponentTree(_ context.Context) ([]ComponentNode, err
 	return components, nil
 }
 
-// UpdateComponentMeta updates a component's name, role, and description after LLM enrichment.
-func (c *FalkorClient) UpdateComponentMeta(_ context.Context, oldQName, newName, role, description string) error {
+// DeleteOrphanComponents removes :Code component nodes that no longer have
+// any symbols attached via PART_OF. This happens when every file in a
+// component's directory is deleted or becomes unsupported — file deletion
+// cascades to symbols (DETACH DELETE) but never touches the directory-keyed
+// component node itself, leaving a ghost that would otherwise appear in
+// GetComponentTree forever. Returns the number of components removed.
+func (c *FalkorClient) DeleteOrphanComponents(_ context.Context) (int64, error) {
+	query := `
+		MATCH (comp:Code {kind: "component"})
+		WHERE NOT ()-[:PART_OF]->(comp)
+		DELETE comp
+		RETURN count(*) AS deleted
+	`
+
+	result, err := c.graph.Query(query, nil, nil)
+	if err != nil {
+		return 0, fmt.Errorf("delete orphan components: %w", err)
+	}
+	if !result.Next() {
+		return 0, nil
+	}
+	return int64(getInt(result.Record(), "deleted")), nil
+}
+
+// GetComponentsSymbolSummaries returns, for every component in the graph,
+// its CURRENT full symbol list formatted as one-line descriptions.
+// Key: component file_path (the same key EnrichComponents uses).
+//
+// This exists because the indexer's in-memory `extracted` slice only covers
+// files changed in the current run — enriching from it alone would describe
+// components using partial/stale symbol lists. The graph is the source of
+// truth for what a component contains right now.
+func (c *FalkorClient) GetComponentsSymbolSummaries(_ context.Context) (map[string][]string, error) {
+	query := `
+		MATCH (comp:Code {kind: "component"})<-[:PART_OF]-(sym:Code)
+		WHERE sym.kind <> 'file' AND sym.kind <> 'component'
+		RETURN comp.file_path AS path,
+		       sym.kind + " " + sym.name + COALESCE(" " + sym.signature, "") AS desc
+	`
+
+	result, err := c.graph.Query(query, nil, nil)
+	if err != nil {
+		return nil, fmt.Errorf("get component symbol summaries: %w", err)
+	}
+
+	summaries := make(map[string][]string)
+	for result.Next() {
+		r := result.Record()
+		path := getString(r, "path")
+		desc := getString(r, "desc")
+		if path == "" || desc == "" {
+			continue
+		}
+		summaries[path] = append(summaries[path], desc)
+	}
+	return summaries, nil
+}
+
+// UpdateComponentMeta updates a component's name, role, description, and
+// qualified_name after LLM enrichment.
+//
+// The node is matched on file_path — the stable natural key shared with
+// UpsertCodeNode's MERGE — NEVER on the mutable qualified_name. Renaming
+// component A to a name component B will later also receive makes
+// qname-based matching hijack the wrong node (observed live: both api dirs
+// converged onto one node). file_path cannot collide.
+func (c *FalkorClient) UpdateComponentMeta(_ context.Context, filePath, newName, role, description string) error {
 	newQName := "component:" + newName
 	query := `
-		MATCH (c:Code {qualified_name: $old_qname, kind: "component"})
+		MATCH (c:Code {file_path: $path, kind: "component"})
 		SET c.name = $name, c.role = $role, c.doc_comment = $desc, c.qualified_name = $new_qname
 	`
 	_, err := c.graph.Query(query, map[string]any{
-		"old_qname": oldQName,
+		"path":      filePath,
 		"name":      newName,
 		"role":      role,
 		"desc":      description,
 		"new_qname": newQName,
 	}, nil)
 	if err != nil {
-		return fmt.Errorf("update component meta %s: %w", oldQName, err)
+		return fmt.Errorf("update component meta %s: %w", filePath, err)
 	}
 	return nil
 }
@@ -608,6 +725,18 @@ func formatVecf32(v []float32) string {
 	return "vecf32([" + strings.Join(parts, ",") + "])"
 }
 
+// vecf32OrNull renders an embedding as a vecf32 literal, or NULL when empty.
+// Assigning NULL in Cypher removes the property, which is the correct
+// representation for nodes without embeddings (file/component pre-enrichment).
+// Using vecf32([]) instead would attempt a zero-length vector write against
+// the fixed-dimension vector index.
+func vecf32OrNull(v []float32) string {
+	if len(v) == 0 {
+		return "NULL"
+	}
+	return formatVecf32(v)
+}
+
 const (
 	defaultNodeBatchSize = 50
 	defaultEdgeBatchSize = 200
@@ -655,7 +784,7 @@ func (c *FalkorClient) upsertNodeChunk(nodes []CodeNode) ([]string, error) {
 			c.role = item.role,
 			c.file_hash = item.hash,
 			c.indexed_at = item.indexed,
-			c.code_embedding = vecf32(item.embedding)
+			c.code_embedding = CASE WHEN item.embedding IS NULL THEN NULL ELSE vecf32(item.embedding) END
 		ON MATCH SET
 			c.name = item.name,
 			c.start_line = item.start,
@@ -665,12 +794,18 @@ func (c *FalkorClient) upsertNodeChunk(nodes []CodeNode) ([]string, error) {
 			c.role = item.role,
 			c.file_hash = item.hash,
 			c.indexed_at = item.indexed,
-			c.code_embedding = vecf32(item.embedding)
+			c.code_embedding = CASE WHEN item.embedding IS NULL THEN NULL ELSE vecf32(item.embedding) END
 		RETURN toString(id(c)) AS uid
 	`
 
 	batch := make([]any, len(nodes))
 	for i, node := range nodes {
+		// Empty embedding → nil → CASE stores NULL (property removed),
+		// mirroring the single-node UpsertCodeNode behavior.
+		var emb any
+		if len(node.Embedding) > 0 {
+			emb = float32SliceToAny(node.Embedding)
+		}
 		batch[i] = map[string]any{
 			"path":      node.FilePath,
 			"qname":     node.QualifiedName,
@@ -686,7 +821,7 @@ func (c *FalkorClient) upsertNodeChunk(nodes []CodeNode) ([]string, error) {
 			"role":      node.Role,
 			"hash":      node.FileHash,
 			"indexed":   node.IndexedAt,
-			"embedding": float32SliceToAny(node.Embedding),
+			"embedding": emb,
 		}
 	}
 
